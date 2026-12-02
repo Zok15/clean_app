@@ -351,6 +351,8 @@ $script:Timer = New-Object Windows.Threading.DispatcherTimer
 $script:Timer.Interval = [TimeSpan]::FromMilliseconds(20)
 $script:VisionTimer = New-Object Windows.Threading.DispatcherTimer
 $script:VisionTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+$script:CacheScanTimer = New-Object Windows.Threading.DispatcherTimer
+$script:CacheScanTimer.Interval = [TimeSpan]::FromMilliseconds(15)
 
 function Set-Status([string]$text) { $script:StatusText.Text = $text }
 
@@ -506,46 +508,75 @@ function Show-CachedFolderRows([string]$root) {
     if ($script:JpegCheck.IsChecked) { $kinds += 'JPEG' }
     if ($script:OtherCheck.IsChecked) { $kinds += 'OTHER' }
     $search = if ($script:RecurseCheck.IsChecked) { [IO.SearchOption]::AllDirectories } else { [IO.SearchOption]::TopDirectoryOnly }
-    $rows = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
-    $totalFiles=0
+    $files = New-Object 'System.Collections.Generic.List[string]'
     foreach ($file in [IO.Directory]::EnumerateFiles($root,'*',$search)) {
-      $info = Get-Item -LiteralPath $file
-      $kind = Get-ExtensionKind $info.Extension
+      $kind = Get-ExtensionKind ([IO.Path]::GetExtension($file))
       if (!$kind -or $kinds -notcontains $kind) { continue }
-      $totalFiles++
-      $quickHash = ''
-      try { $quickHash = [CleanPhotoCore]::QuickFingerprint($file) } catch { continue }
-      $cacheKey = Get-CacheKey $file $info $quickHash
-      $result = Read-CachedAnalysis $cacheKey
-      if (!$result) { continue }
-      $hasXmp = Test-HasXmp $file
-      $status = if ($hasXmp) { 'Защищён XMP' } else { 'В кэше' }
-      $reason = if ($hasXmp) { 'Найден одноимённый .xmp; исходник защищён' } else { 'Превью и метрики загружены из кэша; рекомендации обновятся при запуске анализа' }
-      $rows.Add([pscustomobject]@{
-        Path=$file;Name=$info.Name;Directory=$info.DirectoryName;Extension=$info.Extension;Kind=$kind
-        Length=$info.Length;LastWriteTime=$info.LastWriteTime;PreviewPath=$result.PreviewPath
-        Sharpness=[double]$result.Sharpness;SharpnessText=('{0:N1}' -f $result.Sharpness)
-        Width=$result.Width;Height=$result.Height;PerceptualHash=[UInt64]$result.PerceptualHash;CaptureTime=$result.CaptureTime
-        HasXmp=$hasXmp;QuickHash=$quickHash;CacheKey=$cacheKey;CacheMetadataPath=$result.CacheMetadataPath;CacheHit=$true
-        Status=$status;Reason=$reason;DeleteCandidate=$false;GroupLabel='';FileHash=''
-      })
+      $files.Add($file)
     }
+    $rows = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
+    $script:CacheScan=@{Root=$root;Files=$files;Index=0;Rows=$rows;Kinds=$kinds}
     $script:ReportGrid.ItemsSource=$rows
     $script:ReportGrid.IsReadOnly=$true
-    $script:State=@{Root=$root;Rows=$rows;Results=$rows;Running=$false;Complete=$false;IsCachedPreview=$true}
+    $script:State=@{Root=$root;Rows=$rows;Results=$rows;Running=$true;Complete=$false;IsCachedPreview=$true;CacheLoading=$true}
     $script:PreviewImage.Source=$null; $script:DetailText.Text=''
-    $script:DeleteButton.IsEnabled=$false; $script:SaveButton.IsEnabled=($rows.Count -gt 0)
+    $script:DeleteButton.IsEnabled=$false; $script:SaveButton.IsEnabled=$false
     $script:KeepSelectedButton.IsEnabled=$false; $script:ClearMarksButton.IsEnabled=$false
-    $script:Progress.IsIndeterminate=$false; $script:Progress.Value=0
-    $script:CountText.Text="Кэш: найдено превью и метрик для $($rows.Count) файлов"
-    Set-CachedFolderInfo $root $rows.Count $totalFiles
-    if ($rows.Count -gt 0) { Set-Status ("Показан кэш: {0}. Нажмите «Начать анализ», чтобы обновить рекомендации." -f $rows.Count) }
-    else { Set-Status 'Для этой папки подходящий кэш не найден. Нажмите «Начать анализ».' }
+    $script:Progress.Minimum=0; $script:Progress.Maximum=[Math]::Max(1,$files.Count); $script:Progress.Value=0; $script:Progress.IsIndeterminate=$false
+    $script:AnalyzeButton.IsEnabled=$false; $script:StopButton.IsEnabled=$true; $script:BrowseButton.IsEnabled=$false; $script:FolderBox.IsEnabled=$false; $script:RecentFoldersCombo.IsEnabled=$false
+    $script:CountText.Text="Проверка кэша: файлов $($files.Count)"
+    Set-Status 'Проверяю кэш небольшими порциями…'
+    $script:CacheScanTimer.Start()
   } catch {
     $message = Write-AppError 'load-folder-cache' $_
     Set-Status ('Не удалось показать кэш папки: ' + $message)
   }
 }
+
+$script:CacheScanTimer.Add_Tick({
+  $scan=$script:CacheScan
+  if (!$scan) { $script:CacheScanTimer.Stop(); return }
+  try {
+    $limit=[Math]::Min($scan.Index+8,$scan.Files.Count)
+    while ($scan.Index -lt $limit) {
+      $file=$scan.Files[$scan.Index]; $scan.Index++
+      try {
+        $info=Get-Item -LiteralPath $file
+        $quickHash=[CleanPhotoCore]::QuickFingerprint($file)
+        $cacheKey=Get-CacheKey $file $info $quickHash
+        $result=Read-CachedAnalysis $cacheKey
+        if (!$result) { continue }
+        $hasXmp=Test-HasXmp $file
+        $status=if($hasXmp){'Защищён XMP'}else{'В кэше'}
+        $reason=if($hasXmp){'Найден одноимённый .xmp; исходник защищён'}else{'Превью и метрики загружены из кэша; рекомендации обновятся при запуске анализа'}
+        $scan.Rows.Add([pscustomobject]@{
+          Path=$file;Name=$info.Name;Directory=$info.DirectoryName;Extension=$info.Extension;Kind=(Get-ExtensionKind $info.Extension)
+          Length=$info.Length;LastWriteTime=$info.LastWriteTime;PreviewPath=$result.PreviewPath
+          Sharpness=[double]$result.Sharpness;SharpnessText=('{0:N1}' -f $result.Sharpness)
+          Width=$result.Width;Height=$result.Height;PerceptualHash=[UInt64]$result.PerceptualHash;CaptureTime=$result.CaptureTime
+          HasXmp=$hasXmp;QuickHash=$quickHash;CacheKey=$cacheKey;CacheMetadataPath=$result.CacheMetadataPath;CacheHit=$true
+          Status=$status;Reason=$reason;DeleteCandidate=$false;GroupLabel='';FileHash=''
+        })
+      } catch { }
+    }
+    $script:Progress.Value=$scan.Index
+    $script:CountText.Text="Проверка кэша: $($scan.Index) / $($scan.Files.Count) · найдено превью: $($scan.Rows.Count)"
+    if ($scan.Index -lt $scan.Files.Count) { return }
+    $script:CacheScanTimer.Stop()
+    $script:State.Running=$false; $script:State.CacheLoading=$false; $script:State.Complete=$false
+    $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:BrowseButton.IsEnabled=$true; $script:FolderBox.IsEnabled=$true; $script:RecentFoldersCombo.IsEnabled=$true
+    $script:SaveButton.IsEnabled=($scan.Rows.Count -gt 0)
+    Set-CachedFolderInfo $scan.Root $scan.Rows.Count $scan.Files.Count
+    if ($scan.Rows.Count -gt 0) { Set-Status ("Показан кэш: {0}. Нажмите «Начать анализ», чтобы обновить рекомендации." -f $scan.Rows.Count) }
+    else { Set-Status 'Для этой папки подходящий кэш не найден. Нажмите «Начать анализ».' }
+    $script:CacheScan=$null
+  } catch {
+    $script:CacheScanTimer.Stop()
+    if ($script:State) { $script:State.Running=$false; $script:State.CacheLoading=$false }
+    $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:BrowseButton.IsEnabled=$true; $script:FolderBox.IsEnabled=$true; $script:RecentFoldersCombo.IsEnabled=$true
+    $message=Write-AppError 'load-folder-cache' $_; Set-Status ('Не удалось показать кэш: ' + $message)
+  }
+})
 
 function Save-AnalysisReport {
   if (!$script:State -or !$script:State.Rows) { return $null }
@@ -880,6 +911,14 @@ $script:AnalyzeButton.Add_Click({
 })
 
 $script:StopButton.Add_Click({
+  if ($script:State -and $script:State.CacheLoading) {
+    $script:CacheScanTimer.Stop()
+    $scan=$script:CacheScan
+    if ($scan) { Set-CachedFolderInfo $scan.Root $scan.Rows.Count $scan.Index }
+    $script:CacheScan=$null; $script:State.Running=$false; $script:State.CacheLoading=$false; $script:State.Complete=$false
+    $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:BrowseButton.IsEnabled=$true; $script:FolderBox.IsEnabled=$true; $script:RecentFoldersCombo.IsEnabled=$true
+    Set-Status 'Проверка кэша остановлена. Удаление по этим строкам недоступно.'; return
+  }
   $script:Timer.Stop()
   $script:VisionTimer.Stop()
   if ($script:State -and $script:State.VisionProcess -and !$script:State.VisionProcess.HasExited) { try { $script:State.VisionProcess.Kill() } catch {} }
@@ -979,6 +1018,8 @@ $script:DeleteButton.Add_Click({
 
 $script:Window.Add_Closing({
   try { $script:Timer.Stop() } catch {}
+  try { $script:CacheScanTimer.Stop() } catch {}
+  try { $script:VisionTimer.Stop() } catch {}
 })
 
 $script:Window.Dispatcher.add_UnhandledException({

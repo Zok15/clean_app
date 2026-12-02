@@ -443,23 +443,57 @@ function Set-RecentFolderCacheInfo([string]$path,[int]$cacheCount,[int]$totalCou
   for ($i=$script:RecentFolders.Count-1; $i -ge 0; $i--) {
     if ([string]::Equals($script:RecentFolders[$i].Path,$path,[StringComparison]::OrdinalIgnoreCase)) { $script:RecentFolders.RemoveAt($i) }
   }
-  $label = if ($cacheCount -gt 0) { "✓ кэш $cacheCount/$totalCount" } else { '— кэша нет' }
+  $label = if ($cacheCount -lt 0) { '◷ кэш проверить' } elseif ($cacheCount -gt 0) { "✓ кэш $cacheCount/$totalCount" } else { '— кэша нет' }
   $script:RecentFolders.Insert(0,[pscustomobject]@{Path=$path;CacheCount=$cacheCount;TotalCount=$totalCount;Display=($label + ' · ' + $path)})
   while ($script:RecentFolders.Count -gt 10) { $script:RecentFolders.RemoveAt($script:RecentFolders.Count-1) }
   Save-RecentFolders
 }
 
+function Test-RecentFolderHasImages([string]$path) {
+  $extensions=@('.nef','.nrw','.cr2','.cr3','.arw','.dng','.raf','.orf','.rw2','.pef','.srw','.jpg','.jpeg','.jpe','.jfif','.bmp','.gif','.png','.tif','.tiff','.webp','.heic','.heif','.avif')
+  try {
+    foreach ($file in [IO.Directory]::EnumerateFiles($path,'*',[IO.SearchOption]::TopDirectoryOnly)) {
+      if ($extensions -contains [IO.Path]::GetExtension($file).ToLowerInvariant()) { return $true }
+    }
+    foreach ($directory in [IO.Directory]::EnumerateDirectories($path) | Select-Object -First 12) {
+      foreach ($file in [IO.Directory]::EnumerateFiles($directory,'*',[IO.SearchOption]::TopDirectoryOnly)) {
+        if ($extensions -contains [IO.Path]::GetExtension($file).ToLowerInvariant()) { return $true }
+      }
+    }
+  } catch {}
+  return $false
+}
+
+function Import-WindowsRecentFolders {
+  try {
+    $recentPath=Join-Path $env:APPDATA 'Microsoft\Windows\Recent'
+    $shell=New-Object -ComObject WScript.Shell
+    $shortcuts=Get-ChildItem -LiteralPath $recentPath -Filter '*.lnk' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
+    foreach ($shortcutFile in $shortcuts) {
+      if ($script:RecentFolders.Count -ge 10) { break }
+      try { $target=$shell.CreateShortcut($shortcutFile.FullName).TargetPath } catch { continue }
+      if ([string]::IsNullOrWhiteSpace($target) -or !(Test-Path -LiteralPath $target -PathType Container)) { continue }
+      if ([IO.Path]::GetPathRoot($target).TrimEnd('\') -eq $target.TrimEnd('\')) { continue }
+      if (@($script:RecentFolders | Where-Object { [string]::Equals($_.Path,$target,[StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
+      if (!(Test-RecentFolderHasImages $target)) { continue }
+      $script:RecentFolders.Add([pscustomobject]@{Path=$target;CacheCount=-1;TotalCount=0;Display=('◷ кэш проверить · ' + $target)})
+    }
+    if ($script:RecentFolders.Count -gt 0) { Save-RecentFolders }
+  } catch { Write-AppError 'import-windows-recents' $_ | Out-Null }
+}
+
 function Load-RecentFolders {
-  if (!(Test-Path -LiteralPath $script:SettingsPath -PathType Leaf)) { return }
+  if (!(Test-Path -LiteralPath $script:SettingsPath -PathType Leaf)) { Import-WindowsRecentFolders; return }
   try {
     $settings = Get-Content -LiteralPath $script:SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
     foreach ($item in @($settings.RecentFolders)) {
       if ([string]::IsNullOrWhiteSpace([string]$item.Path)) { continue }
       $cacheCount=[int]$item.CacheCount; $totalCount=[int]$item.TotalCount
-      $label = if ($cacheCount -gt 0) { "✓ кэш $cacheCount/$totalCount" } else { '— кэша нет' }
+      $label = if ($cacheCount -lt 0) { '◷ кэш проверить' } elseif ($cacheCount -gt 0) { "✓ кэш $cacheCount/$totalCount" } else { '— кэша нет' }
       $script:RecentFolders.Add([pscustomobject]@{Path=[string]$item.Path;CacheCount=$cacheCount;TotalCount=$totalCount;Display=($label + ' · ' + [string]$item.Path)})
       if ($script:RecentFolders.Count -ge 10) { break }
     }
+    if ($script:RecentFolders.Count -eq 0) { Import-WindowsRecentFolders }
   } catch { Write-AppError 'load-recent-folders' $_ | Out-Null }
 }
 Load-RecentFolders

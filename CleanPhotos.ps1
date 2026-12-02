@@ -261,7 +261,7 @@ $xaml = @'
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="220"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <TextBox x:Name="FolderBox" Grid.Row="0" Grid.Column="0" Height="30" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
-        <ComboBox x:Name="RecentFoldersCombo" Grid.Row="0" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,0,8,0" DisplayMemberPath="Display" ToolTip="Недавние папки; отметка показывает наличие превью в кэше"/>
+        <ComboBox x:Name="RecentFoldersCombo" Grid.Row="0" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,0,8,0" DisplayMemberPath="Display" ToolTip="Папки, для которых Clean Photos сохранил превью"/>
         <Button x:Name="BrowseButton" Grid.Row="0" Grid.Column="2" Content="Выбрать папку…" Padding="12,4"/>
         <WrapPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0">
           <CheckBox x:Name="RecurseCheck" Content="Проверять подпапки" IsChecked="True" Margin="0,0,20,0"/>
@@ -341,9 +341,11 @@ $previewTemplate = New-Object Windows.DataTemplate
 $previewTemplate.VisualTree = $previewFactory
 $script:ReportGrid.Columns[0].CellTemplate = $previewTemplate
 $script:CacheRoot = Join-Path $env:LOCALAPPDATA 'CleanPhotos\PreviewCache'
-$script:SettingsPath = Join-Path $env:LOCALAPPDATA 'CleanPhotos\Settings.json'
+$script:CacheIndexPath = Join-Path $env:LOCALAPPDATA 'CleanPhotos\CacheIndex.json'
+$script:LegacyRecentPath = Join-Path $env:LOCALAPPDATA 'CleanPhotos\Settings.json'
 $script:RecentFolders = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
 $script:RecentFoldersCombo.ItemsSource = $script:RecentFolders
+Remove-Item -LiteralPath $script:LegacyRecentPath -Force -ErrorAction SilentlyContinue
 $script:State = $null
 $script:Timer = New-Object Windows.Threading.DispatcherTimer
 $script:Timer.Interval = [TimeSpan]::FromMilliseconds(20)
@@ -428,75 +430,42 @@ function Read-CachedAnalysis([string]$key) {
   } catch { return $null }
 }
 
-function Save-RecentFolders {
+function Save-CacheIndex {
   try {
-    $folder = Split-Path -Parent $script:SettingsPath
+    $folder = Split-Path -Parent $script:CacheIndexPath
     New-Item -ItemType Directory -Force -Path $folder | Out-Null
-    @{RecentFolders=@($script:RecentFolders | ForEach-Object { [pscustomobject]@{Path=$_.Path;CacheCount=$_.CacheCount;TotalCount=$_.TotalCount} })} |
-      ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
-  } catch { Write-AppError 'save-recent-folders' $_ | Out-Null }
+    @{CachedFolders=@($script:RecentFolders | ForEach-Object { [pscustomobject]@{Path=$_.Path;CacheCount=$_.CacheCount;TotalCount=$_.TotalCount;LastCached=$_.LastCached} })} |
+      ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:CacheIndexPath -Encoding UTF8
+  } catch { Write-AppError 'save-cache-index' $_ | Out-Null }
 }
 
-function Set-RecentFolderCacheInfo([string]$path,[int]$cacheCount,[int]$totalCount) {
+function Set-CachedFolderInfo([string]$path,[int]$cacheCount,[int]$totalCount) {
   if ([string]::IsNullOrWhiteSpace($path)) { return }
   try { $path=[IO.Path]::GetFullPath($path) } catch { return }
   for ($i=$script:RecentFolders.Count-1; $i -ge 0; $i--) {
     if ([string]::Equals($script:RecentFolders[$i].Path,$path,[StringComparison]::OrdinalIgnoreCase)) { $script:RecentFolders.RemoveAt($i) }
   }
-  $label = if ($cacheCount -lt 0) { '◷ кэш проверить' } elseif ($cacheCount -gt 0) { "✓ кэш $cacheCount/$totalCount" } else { '— кэша нет' }
-  $script:RecentFolders.Insert(0,[pscustomobject]@{Path=$path;CacheCount=$cacheCount;TotalCount=$totalCount;Display=($label + ' · ' + $path)})
+  if ($cacheCount -le 0) { Save-CacheIndex; return }
+  $lastCached=(Get-Date).ToString('o',[Globalization.CultureInfo]::InvariantCulture)
+  $script:RecentFolders.Insert(0,[pscustomobject]@{Path=$path;CacheCount=$cacheCount;TotalCount=$totalCount;LastCached=$lastCached;Display=("✓ кэш $cacheCount/$totalCount · " + $path)})
   while ($script:RecentFolders.Count -gt 10) { $script:RecentFolders.RemoveAt($script:RecentFolders.Count-1) }
-  Save-RecentFolders
+  Save-CacheIndex
 }
 
-function Test-RecentFolderHasImages([string]$path) {
-  $extensions=@('.nef','.nrw','.cr2','.cr3','.arw','.dng','.raf','.orf','.rw2','.pef','.srw','.jpg','.jpeg','.jpe','.jfif','.bmp','.gif','.png','.tif','.tiff','.webp','.heic','.heif','.avif')
+function Load-CachedFolders {
+  if (!(Test-Path -LiteralPath $script:CacheIndexPath -PathType Leaf)) { return }
   try {
-    foreach ($file in [IO.Directory]::EnumerateFiles($path,'*',[IO.SearchOption]::TopDirectoryOnly)) {
-      if ($extensions -contains [IO.Path]::GetExtension($file).ToLowerInvariant()) { return $true }
-    }
-    foreach ($directory in [IO.Directory]::EnumerateDirectories($path) | Select-Object -First 12) {
-      foreach ($file in [IO.Directory]::EnumerateFiles($directory,'*',[IO.SearchOption]::TopDirectoryOnly)) {
-        if ($extensions -contains [IO.Path]::GetExtension($file).ToLowerInvariant()) { return $true }
-      }
-    }
-  } catch {}
-  return $false
-}
-
-function Import-WindowsRecentFolders {
-  try {
-    $recentPath=Join-Path $env:APPDATA 'Microsoft\Windows\Recent'
-    $shell=New-Object -ComObject WScript.Shell
-    $shortcuts=Get-ChildItem -LiteralPath $recentPath -Filter '*.lnk' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
-    foreach ($shortcutFile in $shortcuts) {
-      if ($script:RecentFolders.Count -ge 10) { break }
-      try { $target=$shell.CreateShortcut($shortcutFile.FullName).TargetPath } catch { continue }
-      if ([string]::IsNullOrWhiteSpace($target) -or !(Test-Path -LiteralPath $target -PathType Container)) { continue }
-      if ([IO.Path]::GetPathRoot($target).TrimEnd('\') -eq $target.TrimEnd('\')) { continue }
-      if (@($script:RecentFolders | Where-Object { [string]::Equals($_.Path,$target,[StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
-      if (!(Test-RecentFolderHasImages $target)) { continue }
-      $script:RecentFolders.Add([pscustomobject]@{Path=$target;CacheCount=-1;TotalCount=0;Display=('◷ кэш проверить · ' + $target)})
-    }
-    if ($script:RecentFolders.Count -gt 0) { Save-RecentFolders }
-  } catch { Write-AppError 'import-windows-recents' $_ | Out-Null }
-}
-
-function Load-RecentFolders {
-  if (!(Test-Path -LiteralPath $script:SettingsPath -PathType Leaf)) { Import-WindowsRecentFolders; return }
-  try {
-    $settings = Get-Content -LiteralPath $script:SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    foreach ($item in @($settings.RecentFolders)) {
+    $index = Get-Content -LiteralPath $script:CacheIndexPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($item in @($index.CachedFolders)) {
       if ([string]::IsNullOrWhiteSpace([string]$item.Path)) { continue }
       $cacheCount=[int]$item.CacheCount; $totalCount=[int]$item.TotalCount
-      $label = if ($cacheCount -lt 0) { '◷ кэш проверить' } elseif ($cacheCount -gt 0) { "✓ кэш $cacheCount/$totalCount" } else { '— кэша нет' }
-      $script:RecentFolders.Add([pscustomobject]@{Path=[string]$item.Path;CacheCount=$cacheCount;TotalCount=$totalCount;Display=($label + ' · ' + [string]$item.Path)})
+      if ($cacheCount -le 0 -or !(Test-Path -LiteralPath ([string]$item.Path) -PathType Container)) { continue }
+      $script:RecentFolders.Add([pscustomobject]@{Path=[string]$item.Path;CacheCount=$cacheCount;TotalCount=$totalCount;LastCached=$item.LastCached;Display=("✓ кэш $cacheCount/$totalCount · " + [string]$item.Path)})
       if ($script:RecentFolders.Count -ge 10) { break }
     }
-    if ($script:RecentFolders.Count -eq 0) { Import-WindowsRecentFolders }
-  } catch { Write-AppError 'load-recent-folders' $_ | Out-Null }
+  } catch { Write-AppError 'load-cache-index' $_ | Out-Null }
 }
-Load-RecentFolders
+Load-CachedFolders
 
 function Write-CachedAnalysis([string]$key, $result) {
   if (!$result -or !$result.PreviewPath) { return $null }
@@ -569,7 +538,7 @@ function Show-CachedFolderRows([string]$root) {
     $script:KeepSelectedButton.IsEnabled=$false; $script:ClearMarksButton.IsEnabled=$false
     $script:Progress.IsIndeterminate=$false; $script:Progress.Value=0
     $script:CountText.Text="Кэш: найдено превью и метрик для $($rows.Count) файлов"
-    Set-RecentFolderCacheInfo $root $rows.Count $totalFiles
+    Set-CachedFolderInfo $root $rows.Count $totalFiles
     if ($rows.Count -gt 0) { Set-Status ("Показан кэш: {0}. Нажмите «Начать анализ», чтобы обновить рекомендации." -f $rows.Count) }
     else { Set-Status 'Для этой папки подходящий кэш не найден. Нажмите «Начать анализ».' }
   } catch {
@@ -593,7 +562,7 @@ function Save-AnalysisReport {
     Copy-Item -LiteralPath $path -Destination $latest -Force
     $script:State.ReportPath = $path
     $cachedCount = @($script:State.Rows | Where-Object { $_.PreviewPath -and (Test-Path -LiteralPath $_.PreviewPath -PathType Leaf) }).Count
-    Set-RecentFolderCacheInfo $script:State.Root $cachedCount $script:State.Rows.Count
+    Set-CachedFolderInfo $script:State.Root $cachedCount $script:State.Rows.Count
     return $path
   } catch {
     Write-AppError 'save-analysis-report' $_ | Out-Null
@@ -947,6 +916,9 @@ $script:ClearCacheButton.Add_Click({
   if ($answer -ne [System.Windows.MessageBoxResult]::Yes) { return }
   $script:ReportGrid.ItemsSource = $null; $script:PreviewImage.Source = $null; $script:DetailText.Text = ''
   if (Test-Path -LiteralPath $script:CacheRoot) { Remove-Item -LiteralPath $script:CacheRoot -Recurse -Force -ErrorAction SilentlyContinue }
+  if (Test-Path -LiteralPath $script:CacheIndexPath) { Remove-Item -LiteralPath $script:CacheIndexPath -Force -ErrorAction SilentlyContinue }
+  if (Test-Path -LiteralPath $script:LegacyRecentPath) { Remove-Item -LiteralPath $script:LegacyRecentPath -Force -ErrorAction SilentlyContinue }
+  $script:RecentFolders.Clear()
   $script:State = $null; $script:DeleteButton.IsEnabled = $false; $script:SaveButton.IsEnabled = $false; $script:KeepSelectedButton.IsEnabled = $false; $script:ClearMarksButton.IsEnabled = $false
   $script:CountText.Text = 'Кэш и текущий отчёт очищены.'; Set-Status 'Кэш удалён. Фотофайлы не изменены.'; Update-CacheButton
 })

@@ -1,0 +1,25 @@
+# Local logs and generated installer/build output
+*.log
+*.tmp
+*.bak
+bin/
+obj/
+dist/
+publish/
+
+# Local photo analysis cache or test data
+PreviewCache/
+TestPhotos/
+*.cr2
+*.cr3
+*.nef
+*.arw
+*.dng
+*.raf
+*.orf
+*.rw2
+*.pef
+*.srw
+*.jpg
+*.jpeg
+*.png

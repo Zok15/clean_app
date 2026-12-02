@@ -1,4 +1,5 @@
-﻿param()
+﻿# SPDX-License-Identifier: GPL-3.0-only
+param()
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,System.Drawing,Microsoft.VisualBasic
@@ -248,6 +249,8 @@ $xaml = @'
           <CheckBox x:Name="ExactCheck" Content="Точные дубли" IsChecked="True" Margin="0,0,12,0"/>
           <CheckBox x:Name="SeriesCheck" Content="Слабые варианты серий" IsChecked="True" Margin="0,0,12,0"/>
           <CheckBox x:Name="BlurCheck" Content="Проверить смаз" IsChecked="True"/>
+          <CheckBox x:Name="FaceEyesCheck" Content="Фокус на глазах в портретах" IsChecked="True" Margin="12,0,12,0"/>
+          <CheckBox x:Name="BirdEyesCheck" Content="Фокус на глазах птиц" IsChecked="True"/>
         </WrapPanel>
         <WrapPanel Grid.Row="2" Grid.ColumnSpan="2" Margin="0,8,0,0" VerticalAlignment="Center">
           <TextBlock Text="Строгость:" VerticalAlignment="Center" Margin="0,0,6,0"/>
@@ -303,12 +306,14 @@ $xaml = @'
 
 $reader = New-Object System.Xml.XmlNodeReader ([xml]$xaml)
 $script:Window = [Windows.Markup.XamlReader]::Load($reader)
-$names = 'FolderBox BrowseButton RecurseCheck RawCheck JpegCheck OtherCheck ExactCheck SeriesCheck BlurCheck StrictCombo PermanentCheck EmptyFoldersCheck AnalyzeButton StopButton SaveButton Progress StatusText ReportGrid PreviewImage DetailText KeepSelectedButton ClearMarksButton ClearCacheButton CountText DeleteButton'.Split(' ')
+$names = 'FolderBox BrowseButton RecurseCheck RawCheck JpegCheck OtherCheck ExactCheck SeriesCheck BlurCheck FaceEyesCheck BirdEyesCheck StrictCombo PermanentCheck EmptyFoldersCheck AnalyzeButton StopButton SaveButton Progress StatusText ReportGrid PreviewImage DetailText KeepSelectedButton ClearMarksButton ClearCacheButton CountText DeleteButton'.Split(' ')
 foreach ($name in $names) { Set-Variable -Scope Script -Name $name -Value $script:Window.FindName($name) }
 $script:CacheRoot = Join-Path $env:LOCALAPPDATA 'CleanPhotos\PreviewCache'
 $script:State = $null
 $script:Timer = New-Object Windows.Threading.DispatcherTimer
 $script:Timer.Interval = [TimeSpan]::FromMilliseconds(20)
+$script:VisionTimer = New-Object Windows.Threading.DispatcherTimer
+$script:VisionTimer.Interval = [TimeSpan]::FromMilliseconds(250)
 
 function Set-Status([string]$text) { $script:StatusText.Text = $text }
 
@@ -341,6 +346,8 @@ function Get-CurrentScanOptions {
     Exact=[bool]$script:ExactCheck.IsChecked
     Series=[bool]$script:SeriesCheck.IsChecked
     Blur=[bool]$script:BlurCheck.IsChecked
+    FaceEyes=[bool]$script:FaceEyesCheck.IsChecked
+    BirdEyes=[bool]$script:BirdEyesCheck.IsChecked
     Strictness=$script:StrictCombo.Text
   }
 }
@@ -495,6 +502,16 @@ function Complete-Analysis {
     }
   }
 
+  if ($script:State.VisionComplete) {
+    foreach ($row in $rows) {
+      if ($row.HasXmp -or !$row.PreviewPath) { continue }
+      $vision = $script:State.VisionResults[$row.Path]
+      if ($vision -and $vision.delete -and !$row.DeleteCandidate) {
+        $row.Status = 'Нерезкие глаза'; $row.Reason = [string]$vision.reason; $row.DeleteCandidate = $true; $row.GroupLabel = 'Фокус на глазах'
+      } elseif ($vision -and $vision.reason -and !$row.Reason) { $row.Reason = [string]$vision.reason }
+    }
+  }
+
   foreach ($row in $rows) {
     if ($row.HasXmp) { $row.Status = 'Защищён XMP'; $row.DeleteCandidate = $false; $row.Reason = 'Найден одноимённый .xmp; исходник не предлагается к удалению' }
     elseif (!$row.QuickHash -and $row.PreviewPath) { $row.Status = 'Не удалось проверить файл'; $row.DeleteCandidate = $false; $row.Reason = 'Не удалось зафиксировать состояние файла; удаление заблокировано' }
@@ -525,13 +542,82 @@ function Complete-Analysis {
   Set-Status 'Анализ завершён. Проверьте отметки перед удалением.'
 }
 
+function Start-VisionAnalysis {
+  $options = $script:State.Options
+  if (!$options.FaceEyes -and !$options.BirdEyes) { $script:State.VisionComplete = $true; Complete-Analysis; return }
+  $worker = Join-Path $PSScriptRoot 'VisionWorker.py'
+  $runtimeRoot = Join-Path $env:LOCALAPPDATA 'CleanPhotos\VisionRuntime'
+  $python = Join-Path $runtimeRoot 'Scripts\python.exe'
+  if (!(Test-Path -LiteralPath $python)) {
+    $systemPython = Get-Command python.exe -ErrorAction SilentlyContinue
+    if (!$systemPython) { $systemPython = Get-Command py.exe -ErrorAction SilentlyContinue }
+    $setup = Join-Path $PSScriptRoot 'VisionSetup.ps1'
+    if (!$systemPython -or !(Test-Path -LiteralPath $setup)) {
+      $script:State.VisionComplete = $false; $script:State.Complete = $false
+      foreach ($row in $script:State.Rows) { $row.DeleteCandidate=$false; $row.Status='AI недоступен'; $row.Reason='Не найден Python 3.11+; AI-анализ не завершён, удаление заблокировано' }
+      $script:State.Running = $false; $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:FolderBox.IsEnabled=$true; $script:BrowseButton.IsEnabled=$true
+      $script:DeleteButton.IsEnabled=$false; Set-Status 'Для AI-проверки установите Python 3.11+ и запустите анализ снова.'; return
+    }
+    $sys = New-Object Diagnostics.ProcessStartInfo
+    $sys.FileName = $env:SystemRoot + '\System32\WindowsPowerShell\v1.0\powershell.exe'
+    $sys.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $setup + '" "' + $runtimeRoot + '"'
+    $sys.UseShellExecute=$false; $sys.CreateNoWindow=$true
+    $script:State.VisionProcess=[Diagnostics.Process]::Start($sys); $script:State.VisionMode='setup'; $script:State.Running=$true; $script:State.Complete=$false
+    $script:Progress.IsIndeterminate=$true; Set-Status 'Первичная подготовка локального AI-модуля…'; $script:VisionTimer.Start(); return
+  }
+  if (!(Test-Path -LiteralPath $worker)) {
+    $script:State.VisionComplete = $false; $script:State.Complete = $false
+    foreach ($row in $script:State.Rows) { $row.DeleteCandidate=$false; $row.Status='AI недоступен'; $row.Reason='Для AI-проверки установите Python 3.11+ и зависимости из README; удаление по неполному AI-анализу заблокировано' }
+    $script:State.Running = $false; $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:FolderBox.IsEnabled=$true; $script:BrowseButton.IsEnabled=$true
+    $script:DeleteButton.IsEnabled=$false; Set-Status 'AI-анализ не запущен: не найдены Python или VisionWorker.py.'; return
+  }
+  $manifest = Join-Path $env:TEMP ('cleanphotos-' + [guid]::NewGuid().ToString('N') + '.json')
+  $output = Join-Path $env:TEMP ('cleanphotos-' + [guid]::NewGuid().ToString('N') + '.result.json')
+  $items = @($script:State.Rows | Where-Object { $_.PreviewPath -and !$_.HasXmp } | ForEach-Object { [pscustomobject]@{path=$_.Path;preview=$_.PreviewPath} })
+  @{items=$items;face=[bool]$options.FaceEyes;bird=[bool]$options.BirdEyes} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifest -Encoding UTF8
+  $script:State.VisionManifest=$manifest; $script:State.VisionOutput=$output
+  $psi = New-Object Diagnostics.ProcessStartInfo
+  $psi.FileName = $python
+  $psi.Arguments = '"' + $worker + '" "' + $manifest + '" "' + $output + '"'; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true; $psi.WorkingDirectory=$PSScriptRoot
+  $script:State.VisionProcess=[Diagnostics.Process]::Start($psi)
+  $script:State.Running=$true; $script:State.Complete=$false
+  $script:Progress.IsIndeterminate=$true; Set-Status 'Проверяются глаза на локальном компьютере…'; $script:VisionTimer.Start()
+}
+
+$script:VisionTimer.Add_Tick({
+  if (!$script:State -or !$script:State.VisionProcess) { $script:VisionTimer.Stop(); return }
+  if (!$script:State.VisionProcess.HasExited) { return }
+  $script:VisionTimer.Stop(); $s=$script:State
+  if ($s.VisionMode -eq 'setup') {
+    if ($s.VisionProcess.ExitCode -ne 0) {
+      $s.VisionComplete=$false; $s.Running=$false; $s.Complete=$false
+      foreach ($row in $s.Rows) { $row.DeleteCandidate=$false; $row.Status='AI недоступен'; $row.Reason='Не удалось подготовить AI-зависимости; установите Python 3.11+ и запустите анализ снова' }
+      $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:FolderBox.IsEnabled=$true; $script:BrowseButton.IsEnabled=$true; $script:DeleteButton.IsEnabled=$false; $script:Progress.IsIndeterminate=$false
+      Set-Status 'Не удалось подготовить AI-модуль.'; return
+    }
+    $s.VisionMode='worker'; Start-VisionAnalysis; return
+  }
+  try {
+    if ($script:State.VisionProcess.ExitCode -ne 0 -or !(Test-Path -LiteralPath $s.VisionOutput)) { throw 'VisionWorker не смог выполнить модели. Проверьте зависимости и журнал приложения.' }
+    $data = Get-Content -LiteralPath $s.VisionOutput -Raw | ConvertFrom-Json
+    $map = @{}; foreach ($item in $data.results) { $map[[string]$item.path]=$item }
+    $s.VisionResults=$map; $s.VisionComplete=$true; $s.Running=$false; $s.Complete=$true
+    Complete-Analysis
+  } catch {
+    $s.VisionComplete=$false; $s.Running=$false; $s.Complete=$false
+    foreach ($row in $s.Rows) { $row.DeleteCandidate=$false; $row.Status='AI не завершён'; $row.Reason='Удаление заблокировано: ' + $_.Exception.Message }
+    $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:FolderBox.IsEnabled=$true; $script:BrowseButton.IsEnabled=$true; $script:DeleteButton.IsEnabled=$false; $script:Progress.IsIndeterminate=$false
+    Set-Status ('AI-анализ не завершён: ' + $_.Exception.Message)
+  } finally { Remove-Item -LiteralPath $s.VisionManifest,$s.VisionOutput -Force -ErrorAction SilentlyContinue }
+})
+
 $script:Timer.Add_Tick({
   try {
   if (!$script:State -or !$script:State.Running) { $script:Timer.Stop(); return }
   $s = $script:State
   if ($s.Index -ge $s.Files.Count) {
     $script:Timer.Stop(); $s.Running = $false; $s.Complete = $true
-    try { Complete-Analysis } catch { Set-Status ('Ошибка формирования отчёта: ' + $_.Exception.Message); $script:AnalyzeButton.IsEnabled = $true; $script:StopButton.IsEnabled = $false }
+    try { Start-VisionAnalysis } catch { Set-Status ('Ошибка запуска AI-анализа: ' + $_.Exception.Message); $script:AnalyzeButton.IsEnabled = $true; $script:StopButton.IsEnabled = $false }
     return
   }
   $file = $s.Files[$s.Index]; $s.Index++
@@ -623,9 +709,11 @@ $script:AnalyzeButton.Add_Click({
 
 $script:StopButton.Add_Click({
   $script:Timer.Stop()
+  $script:VisionTimer.Stop()
+  if ($script:State -and $script:State.VisionProcess -and !$script:State.VisionProcess.HasExited) { try { $script:State.VisionProcess.Kill() } catch {} }
   if ($script:State) { $script:State.Running = $false }
   $script:AnalyzeButton.IsEnabled = $true; $script:StopButton.IsEnabled = $false
-  if ($script:State -and $script:State.Results.Count -gt 0) { Complete-Analysis; Set-Status 'Анализ остановлен; отчёт содержит обработанные файлы.' } else { Set-Status 'Анализ остановлен.' }
+  if ($script:State -and $script:State.Results.Count -gt 0) { $script:State.Complete=$false; $script:State.VisionComplete=$false; Complete-Analysis; Set-Status 'Анализ остановлен; удаление по неполному анализу заблокировано.' } else { Set-Status 'Анализ остановлен.' }
 })
 
 $script:ReportGrid.Add_SelectionChanged({
@@ -673,7 +761,7 @@ $script:SaveButton.Add_Click({
 $script:DeleteButton.Add_Click({
   if (!$script:State) { return }
   $current = Get-CurrentScanOptions
-  if ($current.Root -ne $script:State.Options.Root -or $current.Recursive -ne $script:State.Options.Recursive -or $current.Kinds -ne $script:State.Options.Kinds -or $current.Exact -ne $script:State.Options.Exact -or $current.Series -ne $script:State.Options.Series -or $current.Blur -ne $script:State.Options.Blur -or $current.Strictness -ne $script:State.Options.Strictness) {
+  if ($current.Root -ne $script:State.Options.Root -or $current.Recursive -ne $script:State.Options.Recursive -or $current.Kinds -ne $script:State.Options.Kinds -or $current.Exact -ne $script:State.Options.Exact -or $current.Series -ne $script:State.Options.Series -or $current.Blur -ne $script:State.Options.Blur -or $current.FaceEyes -ne $script:State.Options.FaceEyes -or $current.BirdEyes -ne $script:State.Options.BirdEyes -or $current.Strictness -ne $script:State.Options.Strictness) {
     [System.Windows.MessageBox]::Show('Параметры анализа изменились. Запустите анализ заново перед удалением.','Clean Photos',[System.Windows.MessageBoxButton]::OK,[System.Windows.MessageBoxImage]::Warning) | Out-Null
     return
   }

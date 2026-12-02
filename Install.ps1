@@ -7,10 +7,9 @@ $startLink = Join-Path $startMenu 'Clean Photos.lnk'
 $uninstallLink = Join-Path $startMenu 'Uninstall Clean Photos.lnk'
 
 New-Item -ItemType Directory -Force -Path $installRoot,$startMenu | Out-Null
-Copy-Item -LiteralPath (Join-Path $source 'CleanPhotos.ps1') -Destination $installRoot -Force
-Copy-Item -LiteralPath (Join-Path $source 'Uninstall.ps1') -Destination $installRoot -Force
-if (Test-Path -LiteralPath (Join-Path $source 'README.md')) {
-  Copy-Item -LiteralPath (Join-Path $source 'README.md') -Destination $installRoot -Force
+foreach ($fileName in @('CleanPhotos.ps1','VisionWorker.py','VisionSetup.ps1','Uninstall.ps1','README.md','THIRD_PARTY_NOTICES.md','LICENSE')) {
+  $filePath = Join-Path $source $fileName
+  if (Test-Path -LiteralPath $filePath -PathType Leaf) { Copy-Item -LiteralPath $filePath -Destination $installRoot -Force }
 }
 
 $shell = New-Object -ComObject WScript.Shell

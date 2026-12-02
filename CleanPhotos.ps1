@@ -12,6 +12,8 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Windows.Data;
+using System.Windows.Media.Imaging;
 
 public sealed class CleanPreviewResult {
   public string PreviewPath;
@@ -223,9 +225,27 @@ public static class CleanPhotoCore {
     return hash;
   }
 }
+
+public sealed class CleanPreviewPathConverter : IValueConverter {
+  public object Convert(object value, Type targetType, object parameter, CultureInfo culture) {
+    string path = value as string;
+    if (String.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+    try {
+      BitmapImage bitmap = new BitmapImage();
+      bitmap.BeginInit();
+      bitmap.CacheOption = BitmapCacheOption.OnLoad;
+      bitmap.DecodePixelWidth = 164;
+      bitmap.UriSource = new Uri(Path.GetFullPath(path), UriKind.Absolute);
+      bitmap.EndInit();
+      bitmap.Freeze();
+      return bitmap;
+    } catch { return null; }
+  }
+  public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) { return Binding.DoNothing; }
+}
 '@
 
-Add-Type -TypeDefinition $coreSource -ReferencedAssemblies 'System.dll','System.Drawing.dll','System.Core.dll'
+Add-Type -TypeDefinition $coreSource -ReferencedAssemblies 'System.dll','System.Drawing.dll','System.Core.dll','PresentationCore.dll','PresentationFramework.dll','WindowsBase.dll'
 
 $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Clean Photos" Height="760" Width="1220" MinHeight="620" MinWidth="980" WindowStartupLocation="CenterScreen" Background="#F4F6F8" FontFamily="Segoe UI">
@@ -308,6 +328,16 @@ $reader = New-Object System.Xml.XmlNodeReader ([xml]$xaml)
 $script:Window = [Windows.Markup.XamlReader]::Load($reader)
 $names = 'FolderBox BrowseButton RecurseCheck RawCheck JpegCheck OtherCheck ExactCheck SeriesCheck BlurCheck FaceEyesCheck BirdEyesCheck StrictCombo PermanentCheck EmptyFoldersCheck AnalyzeButton StopButton SaveButton Progress StatusText ReportGrid PreviewImage DetailText KeepSelectedButton ClearMarksButton ClearCacheButton CountText DeleteButton'.Split(' ')
 foreach ($name in $names) { Set-Variable -Scope Script -Name $name -Value $script:Window.FindName($name) }
+$previewFactory = [Windows.FrameworkElementFactory]::new([Windows.Controls.Image])
+$previewFactory.SetValue([Windows.Controls.Image]::WidthProperty,[double]82)
+$previewFactory.SetValue([Windows.Controls.Image]::HeightProperty,[double]56)
+$previewFactory.SetValue([Windows.Controls.Image]::StretchProperty,[Windows.Media.Stretch]::Uniform)
+$previewBinding = New-Object Windows.Data.Binding('PreviewPath')
+$previewBinding.Converter = New-Object CleanPreviewPathConverter
+$previewFactory.SetBinding([Windows.Controls.Image]::SourceProperty,$previewBinding)
+$previewTemplate = New-Object Windows.DataTemplate
+$previewTemplate.VisualTree = $previewFactory
+$script:ReportGrid.Columns[0].CellTemplate = $previewTemplate
 $script:CacheRoot = Join-Path $env:LOCALAPPDATA 'CleanPhotos\PreviewCache'
 $script:State = $null
 $script:Timer = New-Object Windows.Threading.DispatcherTimer

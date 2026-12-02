@@ -591,9 +591,9 @@ function Complete-Analysis {
     # Compare only within one directory. A matching timestamp across separate
     # folders must never turn unrelated keepers into one deletion series.
     $seriesKindGroups = @($valid | Where-Object { !$_.DeleteCandidate -and $_.PerceptualHash -ne 0 } | Group-Object { $_.Directory + '|' + $_.Kind })
-    # Hamming thresholds are intentionally tight: smaller means a closer visual
-    # match. The previous strict value (24/64) joined unrelated frames.
-    $threshold = switch ($script:State.Options.Strictness) { 'Осторожно' { 4 } 'Строго' { 8 } default { 6 } }
+    # Smaller Hamming distance means a closer visual match. The old strict
+    # value (24/64) joined unrelated frames; series are now also span-bounded.
+    $threshold = switch ($script:State.Options.Strictness) { 'Осторожно' { 6 } 'Строго' { 16 } default { 12 } }
     # EXIF often stores only whole seconds. Numbered-file fallback is mapped
     # to the same interval assuming an 8 fps burst rate.
     $timeGap = switch ($script:State.Options.Strictness) { 'Осторожно' { 10 } 'Строго' { 30 } default { 20 } }
@@ -619,7 +619,12 @@ function Complete-Analysis {
             $n1 = Get-FileNumber $row.Name; $n2 = Get-FileNumber $prev.Name; $n0 = Get-FileNumber $anchor.Name
             $gapOkay = ($null -ne $n1 -and $null -ne $n2 -and $null -ne $n0 -and [math]::Abs($n1 - $n2) -le $numberGap -and [math]::Abs($n1 - $n0) -le $numberGap)
           }
-          if ($gapOkay) { $join = ([CleanPhotoCore]::Hamming([UInt64]$row.PerceptualHash,[UInt64]$anchor.PerceptualHash) -le $threshold) }
+          if ($gapOkay) {
+            $recentMembers = @($current | Select-Object -Last 5)
+            foreach ($member in $recentMembers) {
+              if ([CleanPhotoCore]::Hamming([UInt64]$row.PerceptualHash,[UInt64]$member.PerceptualHash) -le $threshold) { $join=$true; break }
+            }
+          }
         }
         if (!$join -and $current.Count -gt 0) { [void]$components.Add(@($current.ToArray())); $current.Clear() }
         [void]$current.Add($row)
@@ -630,10 +635,10 @@ function Complete-Analysis {
         $keeper = $component | Sort-Object @{Expression='Sharpness';Descending=$true}, @{Expression='Width';Descending=$true} | Select-Object -First 1
         foreach ($row in $component) {
           if ($row.Path -eq $keeper.Path -or $row.DeleteCandidate) { continue }
-          if ($keeper.Sharpness -le 0 -or $row.Sharpness -le 0 -or $row.Sharpness -gt ($keeper.Sharpness * 0.75)) { continue }
+          if ($keeper.Sharpness -le 0 -or $row.Sharpness -le 0 -or $row.Sharpness -gt ($keeper.Sharpness * 0.90)) { continue }
           $row.GroupLabel = 'Похожая серия'
           $row.Status = 'Вариант серии'
-          $row.Reason = 'Оценка резкости минимум на 25% ниже похожего кадра ' + $keeper.Name
+          $row.Reason = 'Оценка резкости минимум на 10% ниже похожего кадра ' + $keeper.Name
           $row.DeleteCandidate = $true
         }
       }
@@ -648,7 +653,7 @@ function Complete-Analysis {
       foreach ($row in $batch.Group) {
         if ($row.DeleteCandidate -or $row.Status -eq 'Точный дубль') { continue }
         if ($floor -gt 0 -and $row.Sharpness -lt ($floor * 0.55)) {
-          $row.Status = 'Проверить смаз'; $row.Reason = 'Очень низкая оценка резкости в этой папке; проверьте превью при увеличении'
+          $row.Status = 'Кандидат: смаз'; $row.Reason = 'Оценка резкости аномально низкая для этой папки; кадр заметно смазан'; $row.DeleteCandidate = $true; $row.GroupLabel = 'Смазанный кадр'
         }
       }
     }
@@ -753,7 +758,7 @@ $script:VisionTimer.Add_Tick({
   }
   try {
     if ($script:State.VisionProcess.ExitCode -ne 0 -or !(Test-Path -LiteralPath $s.VisionOutput)) { throw 'VisionWorker не смог выполнить модели. Проверьте зависимости и журнал приложения.' }
-    $data = Get-Content -LiteralPath $s.VisionOutput -Raw | ConvertFrom-Json
+    $data = Get-Content -LiteralPath $s.VisionOutput -Raw -Encoding UTF8 | ConvertFrom-Json
     $map = @{}; foreach ($item in $data.results) { $map[[string]$item.path]=$item }
     $s.VisionResults=$map; $s.VisionComplete=$true; $s.Running=$false; $s.Complete=$true
     Complete-Analysis
@@ -903,7 +908,10 @@ $script:KeepSelectedButton.Add_Click({
 })
 
 $script:ClearMarksButton.Add_Click({
-  foreach ($row in $script:State.Rows) { $row.DeleteCandidate = $false; if ($row.Status -in @('Точный дубль','Вариант серии')) { $row.Status = 'Оставить'; $row.Reason = 'Отметка снята пользователем' } }
+  foreach ($row in $script:State.Rows) {
+    if ($row.DeleteCandidate -and $row.Status -notlike 'Защищён*') { $row.Status='Оставить'; $row.Reason='Отметка снята пользователем' }
+    $row.DeleteCandidate = $false
+  }
   Save-AnalysisReport | Out-Null
   $script:ReportGrid.Items.Refresh(); $script:DeleteButton.IsEnabled = $false; $script:CountText.Text = "Файлов: $($script:State.Rows.Count) · отмечено: 0 · защищено XMP: $(@($script:State.Rows | Where-Object HasXmp).Count)"
 })

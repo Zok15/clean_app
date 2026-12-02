@@ -57,18 +57,18 @@ def faces(preview, detector):
     detector.setInputSize((w, h))
     _, found = detector.detect(image)
     if found is None or len(found) == 0:
-        return None, "Портрет не найден"
+        return None, ""
     if len(found) != 1:
-        return None, "Групповой кадр: проверка глаз не применяется"
+        return None, ""
     f = found[0]
     fw, fh = float(f[2]), float(f[3])
     if fw < 90 or fh < 90:
-        return None, "Лицо слишком мелкое для надёжной проверки глаз"
+        return None, ""
     eyes = [(float(f[4]), float(f[5])), (float(f[6]), float(f[7]))]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     scores = [sharpness(gray, x, y, max(5, fw * .055)) for x, y in eyes]
     if any(v is None for v in scores):
-        return None, "Глаза недостаточно видны для оценки"
+        return None, ""
     # Conservative fixed threshold for 1000px cached previews. Only two clearly
     # soft eye regions are flagged; uncertain detections are left untouched.
     if max(scores) < 28:
@@ -127,12 +127,12 @@ def bird(preview, box_net, eye_net):
         return None, "Не удалось прочитать превью"
     boxes = yolox_birds(image, box_net)
     if len(boxes) != 1:
-        return None, "Птица не найдена однозначно"
+        return None, ""
     x, y, w, h = boxes[0]
     ih, iw = image.shape[:2]
     x0, y0, x1, y1 = max(0,x), max(0,y), min(iw,x+w), min(ih,y+h)
     if x1-x0 < 80 or y1-y0 < 80:
-        return None, "Птица слишком мелкая для проверки глаз"
+        return None, ""
     crop = cv2.cvtColor(cv2.resize(image[y0:y1, x0:x1], (416, 416)), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     mean = np.array([.485,.456,.406],np.float32); std=np.array([.229,.224,.225],np.float32)
     blob = (((crop-mean)/std).transpose(2,0,1))[None,...]
@@ -147,14 +147,14 @@ def bird(preview, box_net, eye_net):
     points=coord.reshape(3,2); visible=vis
     eye_ids=[i for i in (0,1) if visible[i] >= .3]
     if not eye_ids:
-        return None, "Глаз птицы не виден модели"
+        return None, ""
     gray=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY); scores=[]
     for i in eye_ids:
         ex=x0+float(points[i][0])*(x1-x0); ey=y0+float(points[i][1])*(y1-y0)
         scores.append(sharpness(gray,ex,ey,max(5,min(x1-x0,y1-y0)*.045)))
     scores=[s for s in scores if s is not None]
     if not scores:
-        return None, "Недостаточно деталей глаза птицы"
+        return None, ""
     if max(scores) < 22:
         return True, "Птица найдена: видимый глаз имеет очень низкую локальную резкость"
     return None, "Птица найдена: глаз не выглядит явно нерезким"

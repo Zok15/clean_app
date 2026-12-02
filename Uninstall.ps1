@@ -11,4 +11,5 @@ Remove-Item -LiteralPath $installRoot -Recurse -Force -ErrorAction SilentlyConti
 Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'CleanPhotos\PreviewCache') -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'CleanPhotos\VisionRuntime') -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'CleanPhotos\VisionModels') -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'CleanPhotos\Settings.json') -Force -ErrorAction SilentlyContinue
 [System.Windows.MessageBox]::Show('Приложение удалено. Фотографии не затронуты.','Clean Photos',[System.Windows.MessageBoxButton]::OK,[System.Windows.MessageBoxImage]::Information) | Out-Null

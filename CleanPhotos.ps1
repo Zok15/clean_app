@@ -259,9 +259,10 @@ $xaml = @'
     <GroupBox Grid.Row="1" Header="Папка и параметры" Padding="10" Margin="0,0,0,10">
       <Grid>
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="220"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <TextBox x:Name="FolderBox" Grid.Row="0" Grid.Column="0" Height="30" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
-        <Button x:Name="BrowseButton" Grid.Row="0" Grid.Column="1" Content="Выбрать папку…" Padding="12,4"/>
+        <ComboBox x:Name="RecentFoldersCombo" Grid.Row="0" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,0,8,0" DisplayMemberPath="Display" ToolTip="Недавние папки; отметка показывает наличие превью в кэше"/>
+        <Button x:Name="BrowseButton" Grid.Row="0" Grid.Column="2" Content="Выбрать папку…" Padding="12,4"/>
         <WrapPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0">
           <CheckBox x:Name="RecurseCheck" Content="Проверять подпапки" IsChecked="True" Margin="0,0,20,0"/>
           <CheckBox x:Name="RawCheck" Content="RAW" IsChecked="True" Margin="0,0,12,0"/>
@@ -327,7 +328,7 @@ $xaml = @'
 
 $reader = New-Object System.Xml.XmlNodeReader ([xml]$xaml)
 $script:Window = [Windows.Markup.XamlReader]::Load($reader)
-$names = 'FolderBox BrowseButton RecurseCheck RawCheck JpegCheck OtherCheck ExactCheck SeriesCheck BlurCheck FaceEyesCheck BirdEyesCheck StrictCombo PermanentCheck EmptyFoldersCheck AnalyzeButton StopButton SaveButton Progress StatusText ReportGrid PreviewImage DetailText KeepSelectedButton ClearMarksButton ClearCacheButton CountText DeleteButton'.Split(' ')
+$names = 'FolderBox RecentFoldersCombo BrowseButton RecurseCheck RawCheck JpegCheck OtherCheck ExactCheck SeriesCheck BlurCheck FaceEyesCheck BirdEyesCheck StrictCombo PermanentCheck EmptyFoldersCheck AnalyzeButton StopButton SaveButton Progress StatusText ReportGrid PreviewImage DetailText KeepSelectedButton ClearMarksButton ClearCacheButton CountText DeleteButton'.Split(' ')
 foreach ($name in $names) { Set-Variable -Scope Script -Name $name -Value $script:Window.FindName($name) }
 $previewFactory = [Windows.FrameworkElementFactory]::new([Windows.Controls.Image])
 $previewFactory.SetValue([Windows.Controls.Image]::WidthProperty,[double]82)
@@ -340,6 +341,9 @@ $previewTemplate = New-Object Windows.DataTemplate
 $previewTemplate.VisualTree = $previewFactory
 $script:ReportGrid.Columns[0].CellTemplate = $previewTemplate
 $script:CacheRoot = Join-Path $env:LOCALAPPDATA 'CleanPhotos\PreviewCache'
+$script:SettingsPath = Join-Path $env:LOCALAPPDATA 'CleanPhotos\Settings.json'
+$script:RecentFolders = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
+$script:RecentFoldersCombo.ItemsSource = $script:RecentFolders
 $script:State = $null
 $script:Timer = New-Object Windows.Threading.DispatcherTimer
 $script:Timer.Interval = [TimeSpan]::FromMilliseconds(20)
@@ -424,6 +428,42 @@ function Read-CachedAnalysis([string]$key) {
   } catch { return $null }
 }
 
+function Save-RecentFolders {
+  try {
+    $folder = Split-Path -Parent $script:SettingsPath
+    New-Item -ItemType Directory -Force -Path $folder | Out-Null
+    @{RecentFolders=@($script:RecentFolders | ForEach-Object { [pscustomobject]@{Path=$_.Path;CacheCount=$_.CacheCount;TotalCount=$_.TotalCount} })} |
+      ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+  } catch { Write-AppError 'save-recent-folders' $_ | Out-Null }
+}
+
+function Set-RecentFolderCacheInfo([string]$path,[int]$cacheCount,[int]$totalCount) {
+  if ([string]::IsNullOrWhiteSpace($path)) { return }
+  try { $path=[IO.Path]::GetFullPath($path) } catch { return }
+  for ($i=$script:RecentFolders.Count-1; $i -ge 0; $i--) {
+    if ([string]::Equals($script:RecentFolders[$i].Path,$path,[StringComparison]::OrdinalIgnoreCase)) { $script:RecentFolders.RemoveAt($i) }
+  }
+  $label = if ($cacheCount -gt 0) { "✓ кэш $cacheCount/$totalCount" } else { '— кэша нет' }
+  $script:RecentFolders.Insert(0,[pscustomobject]@{Path=$path;CacheCount=$cacheCount;TotalCount=$totalCount;Display=($label + ' · ' + $path)})
+  while ($script:RecentFolders.Count -gt 10) { $script:RecentFolders.RemoveAt($script:RecentFolders.Count-1) }
+  Save-RecentFolders
+}
+
+function Load-RecentFolders {
+  if (!(Test-Path -LiteralPath $script:SettingsPath -PathType Leaf)) { return }
+  try {
+    $settings = Get-Content -LiteralPath $script:SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($item in @($settings.RecentFolders)) {
+      if ([string]::IsNullOrWhiteSpace([string]$item.Path)) { continue }
+      $cacheCount=[int]$item.CacheCount; $totalCount=[int]$item.TotalCount
+      $label = if ($cacheCount -gt 0) { "✓ кэш $cacheCount/$totalCount" } else { '— кэша нет' }
+      $script:RecentFolders.Add([pscustomobject]@{Path=[string]$item.Path;CacheCount=$cacheCount;TotalCount=$totalCount;Display=($label + ' · ' + [string]$item.Path)})
+      if ($script:RecentFolders.Count -ge 10) { break }
+    }
+  } catch { Write-AppError 'load-recent-folders' $_ | Out-Null }
+}
+Load-RecentFolders
+
 function Write-CachedAnalysis([string]$key, $result) {
   if (!$result -or !$result.PreviewPath) { return $null }
   $paths = Get-CachePaths $key
@@ -464,10 +504,12 @@ function Show-CachedFolderRows([string]$root) {
     if ($script:OtherCheck.IsChecked) { $kinds += 'OTHER' }
     $search = if ($script:RecurseCheck.IsChecked) { [IO.SearchOption]::AllDirectories } else { [IO.SearchOption]::TopDirectoryOnly }
     $rows = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
+    $totalFiles=0
     foreach ($file in [IO.Directory]::EnumerateFiles($root,'*',$search)) {
       $info = Get-Item -LiteralPath $file
       $kind = Get-ExtensionKind $info.Extension
       if (!$kind -or $kinds -notcontains $kind) { continue }
+      $totalFiles++
       $quickHash = ''
       try { $quickHash = [CleanPhotoCore]::QuickFingerprint($file) } catch { continue }
       $cacheKey = Get-CacheKey $file $info $quickHash
@@ -493,6 +535,7 @@ function Show-CachedFolderRows([string]$root) {
     $script:KeepSelectedButton.IsEnabled=$false; $script:ClearMarksButton.IsEnabled=$false
     $script:Progress.IsIndeterminate=$false; $script:Progress.Value=0
     $script:CountText.Text="Кэш: найдено превью и метрик для $($rows.Count) файлов"
+    Set-RecentFolderCacheInfo $root $rows.Count $totalFiles
     if ($rows.Count -gt 0) { Set-Status ("Показан кэш: {0}. Нажмите «Начать анализ», чтобы обновить рекомендации." -f $rows.Count) }
     else { Set-Status 'Для этой папки подходящий кэш не найден. Нажмите «Начать анализ».' }
   } catch {
@@ -515,6 +558,8 @@ function Save-AnalysisReport {
     $script:State.Rows | Select-Object Path,Name,Directory,Kind,Status,DeleteCandidate,Reason,GroupLabel,Sharpness,Width,Height,Length,HasXmp,CaptureTime,CacheHit | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8
     Copy-Item -LiteralPath $path -Destination $latest -Force
     $script:State.ReportPath = $path
+    $cachedCount = @($script:State.Rows | Where-Object { $_.PreviewPath -and (Test-Path -LiteralPath $_.PreviewPath -PathType Leaf) }).Count
+    Set-RecentFolderCacheInfo $script:State.Root $cachedCount $script:State.Rows.Count
     return $path
   } catch {
     Write-AppError 'save-analysis-report' $_ | Out-Null
@@ -783,6 +828,16 @@ $script:BrowseButton.Add_Click({
     $script:FolderBox.Text = $dialog.SelectedPath
     Show-CachedFolderRows $dialog.SelectedPath
   }
+})
+
+$script:RecentFoldersCombo.Add_SelectionChanged({
+  $recent = $script:RecentFoldersCombo.SelectedItem
+  if (!$recent -or !$recent.Path) { return }
+  $path = [string]$recent.Path
+  $script:RecentFoldersCombo.SelectedItem = $null
+  if (!(Test-Path -LiteralPath $path -PathType Container)) { Set-Status ('Папка больше не найдена: ' + $path); return }
+  $script:FolderBox.Text = $path
+  Show-CachedFolderRows $path
 })
 
 $script:AnalyzeButton.Add_Click({

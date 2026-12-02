@@ -2,7 +2,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,System.Drawing,Microsoft.VisualBasic
+Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,System.Xaml,System.Drawing,Microsoft.VisualBasic
 
 $coreSource = @'
 using System;
@@ -245,7 +245,8 @@ public sealed class CleanPreviewPathConverter : IValueConverter {
 }
 '@
 
-Add-Type -TypeDefinition $coreSource -ReferencedAssemblies 'System.dll','System.Drawing.dll','System.Core.dll','PresentationCore.dll','PresentationFramework.dll','WindowsBase.dll'
+$wpfReferences = @([Windows.Media.Imaging.BitmapImage].Assembly.Location,[Windows.Data.Binding].Assembly.Location,[Windows.FrameworkElementFactory].Assembly.Location,[Windows.DependencyObject].Assembly.Location,[Windows.Markup.XamlReader].Assembly.Location,[System.Windows.Markup.IUriContext].Assembly.Location) | Select-Object -Unique
+Add-Type -TypeDefinition $coreSource -ReferencedAssemblies (@('System.dll','System.Drawing.dll','System.Core.dll') + $wpfReferences)
 
 $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Clean Photos" Height="760" Width="1220" MinHeight="620" MinWidth="980" WindowStartupLocation="CenterScreen" Background="#F4F6F8" FontFamily="Segoe UI">

@@ -424,6 +424,27 @@ function Get-FileNumber([string]$name) {
   return $null
 }
 
+function Save-AnalysisReport {
+  if (!$script:State -or !$script:State.Rows) { return $null }
+  try {
+    $reportRoot = Join-Path $env:LOCALAPPDATA 'CleanPhotos\Reports'
+    New-Item -ItemType Directory -Force -Path $reportRoot | Out-Null
+    if (!$script:State.ReportPath) {
+      $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+      $script:State.ReportPath = Join-Path $reportRoot ('CleanPhotos-' + $stamp + '.csv')
+    }
+    $path = $script:State.ReportPath
+    $latest = Join-Path $reportRoot 'Latest-report.csv'
+    $script:State.Rows | Select-Object Path,Name,Directory,Kind,Status,DeleteCandidate,Reason,GroupLabel,Sharpness,Width,Height,Length,HasXmp,CaptureTime,CacheHit | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8
+    Copy-Item -LiteralPath $path -Destination $latest -Force
+    $script:State.ReportPath = $path
+    return $path
+  } catch {
+    Write-AppError 'save-analysis-report' $_ | Out-Null
+    return $null
+  }
+}
+
 function Complete-Analysis {
   $rows = @($script:State.Results)
   $valid = @($rows | Where-Object { $_.PreviewPath -and !$_.HasXmp })
@@ -442,10 +463,12 @@ function Complete-Analysis {
   }
 
   if ($script:State.Options.Series) {
-    $seriesKindGroups = @($valid | Where-Object { !$_.DeleteCandidate -and $_.PerceptualHash -ne 0 } | Group-Object Kind)
-    # Series detection is intentionally permissive: this only creates review
-    # candidates; deletion still requires the user's confirmation.
-    $threshold = switch ($script:State.Options.Strictness) { 'Осторожно' { 8 } 'Строго' { 24 } default { 16 } }
+    # Compare only within one directory. A matching timestamp across separate
+    # folders must never turn unrelated keepers into one deletion series.
+    $seriesKindGroups = @($valid | Where-Object { !$_.DeleteCandidate -and $_.PerceptualHash -ne 0 } | Group-Object { $_.Directory + '|' + $_.Kind })
+    # Hamming thresholds are intentionally tight: smaller means a closer visual
+    # match. The previous strict value (24/64) joined unrelated frames.
+    $threshold = switch ($script:State.Options.Strictness) { 'Осторожно' { 4 } 'Строго' { 8 } default { 6 } }
     # EXIF often stores only whole seconds. Numbered-file fallback is mapped
     # to the same interval assuming an 8 fps burst rate.
     $timeGap = switch ($script:State.Options.Strictness) { 'Осторожно' { 10 } 'Строго' { 30 } default { 20 } }
@@ -453,22 +476,25 @@ function Complete-Analysis {
     foreach ($kindGroup in $seriesKindGroups) {
       $kindRows = @($kindGroup.Group)
       if (@($kindRows | Where-Object { !$_.CaptureTime }).Count -eq 0) { $seriesRows = @($kindRows | Sort-Object CaptureTime,Directory,Name) }
-      else { $seriesRows = @($kindRows | Sort-Object Directory,Name) }
+      else { $seriesRows = @($kindRows | Sort-Object Directory,@{Expression={ $n = Get-FileNumber $_.Name; if ($null -eq $n) { [long]::MaxValue } else { $n } }},Name) }
       $components = New-Object System.Collections.ArrayList
       $current = New-Object System.Collections.ArrayList
       foreach ($row in $seriesRows) {
         $join = $false
         if ($current.Count -gt 0) {
           $prev = $current[$current.Count - 1]
+          $anchor = $current[0]
           $gapOkay = $false
-          if ($row.CaptureTime -and $prev.CaptureTime) { $gapOkay = [math]::Abs(($row.CaptureTime - $prev.CaptureTime).TotalSeconds) -le $timeGap }
+          if ($row.CaptureTime -and $prev.CaptureTime -and $anchor.CaptureTime) {
+            $adjacentGap = [math]::Abs(($row.CaptureTime - $prev.CaptureTime).TotalSeconds)
+            $seriesSpan = [math]::Abs(($row.CaptureTime - $anchor.CaptureTime).TotalSeconds)
+            $gapOkay = ($adjacentGap -le $timeGap -and $seriesSpan -le $timeGap)
+          }
           else {
-            $n1 = Get-FileNumber $row.Name; $n2 = Get-FileNumber $prev.Name
-            $gapOkay = ($row.Directory -eq $prev.Directory -and $null -ne $n1 -and $null -ne $n2 -and [math]::Abs($n1 - $n2) -le $numberGap)
+            $n1 = Get-FileNumber $row.Name; $n2 = Get-FileNumber $prev.Name; $n0 = Get-FileNumber $anchor.Name
+            $gapOkay = ($null -ne $n1 -and $null -ne $n2 -and $null -ne $n0 -and [math]::Abs($n1 - $n2) -le $numberGap -and [math]::Abs($n1 - $n0) -le $numberGap)
           }
-          if ($gapOkay) {
-            foreach ($member in $current) { if ([CleanPhotoCore]::Hamming([UInt64]$row.PerceptualHash,[UInt64]$member.PerceptualHash) -le $threshold) { $join = $true; break } }
-          }
+          if ($gapOkay) { $join = ([CleanPhotoCore]::Hamming([UInt64]$row.PerceptualHash,[UInt64]$anchor.PerceptualHash) -le $threshold) }
         }
         if (!$join -and $current.Count -gt 0) { [void]$components.Add(@($current.ToArray())); $current.Clear() }
         [void]$current.Add($row)
@@ -479,9 +505,10 @@ function Complete-Analysis {
         $keeper = $component | Sort-Object @{Expression='Sharpness';Descending=$true}, @{Expression='Width';Descending=$true} | Select-Object -First 1
         foreach ($row in $component) {
           if ($row.Path -eq $keeper.Path -or $row.DeleteCandidate) { continue }
+          if ($keeper.Sharpness -le 0 -or $row.Sharpness -le 0 -or $row.Sharpness -gt ($keeper.Sharpness * 0.75)) { continue }
           $row.GroupLabel = 'Похожая серия'
           $row.Status = 'Вариант серии'
-          $row.Reason = 'Слабее выбранного кадра ' + $keeper.Name + ' (оценка резкости ниже/сходная сцена)'
+          $row.Reason = 'Оценка резкости минимум на 25% ниже похожего кадра ' + $keeper.Name
           $row.DeleteCandidate = $true
         }
       }
@@ -539,7 +566,9 @@ function Complete-Analysis {
   }
   Update-ReportSummary
   Update-CacheButton
-  Set-Status 'Анализ завершён. Проверьте отметки перед удалением.'
+  $reportPath = Save-AnalysisReport
+  if ($reportPath) { Set-Status ('Отчёт сохранён: ' + $reportPath) }
+  else { Set-Status 'Анализ завершён, но CSV не удалось сохранить. Проверьте папку CleanPhotos\Reports.' }
 }
 
 function Start-VisionAnalysis {
@@ -556,7 +585,7 @@ function Start-VisionAnalysis {
       $script:State.VisionComplete = $false; $script:State.Complete = $false
       foreach ($row in $script:State.Rows) { $row.DeleteCandidate=$false; $row.Status='AI недоступен'; $row.Reason='Не найден Python 3.11+; AI-анализ не завершён, удаление заблокировано' }
       $script:State.Running = $false; $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:FolderBox.IsEnabled=$true; $script:BrowseButton.IsEnabled=$true
-      $script:DeleteButton.IsEnabled=$false; Set-Status 'Для AI-проверки установите Python 3.11+ и запустите анализ снова.'; return
+      $script:DeleteButton.IsEnabled=$false; $reportPath=Save-AnalysisReport; Set-Status ('AI недоступен. Отчёт сохранён: ' + $reportPath); return
     }
     $sys = New-Object Diagnostics.ProcessStartInfo
     $sys.FileName = $env:SystemRoot + '\System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -569,7 +598,7 @@ function Start-VisionAnalysis {
     $script:State.VisionComplete = $false; $script:State.Complete = $false
     foreach ($row in $script:State.Rows) { $row.DeleteCandidate=$false; $row.Status='AI недоступен'; $row.Reason='Для AI-проверки установите Python 3.11+ и зависимости из README; удаление по неполному AI-анализу заблокировано' }
     $script:State.Running = $false; $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:FolderBox.IsEnabled=$true; $script:BrowseButton.IsEnabled=$true
-    $script:DeleteButton.IsEnabled=$false; Set-Status 'AI-анализ не запущен: не найдены Python или VisionWorker.py.'; return
+    $script:DeleteButton.IsEnabled=$false; $reportPath=Save-AnalysisReport; Set-Status ('AI-анализ не запущен. Отчёт сохранён: ' + $reportPath); return
   }
   $manifest = Join-Path $env:TEMP ('cleanphotos-' + [guid]::NewGuid().ToString('N') + '.json')
   $output = Join-Path $env:TEMP ('cleanphotos-' + [guid]::NewGuid().ToString('N') + '.result.json')
@@ -593,7 +622,7 @@ $script:VisionTimer.Add_Tick({
       $s.VisionComplete=$false; $s.Running=$false; $s.Complete=$false
       foreach ($row in $s.Rows) { $row.DeleteCandidate=$false; $row.Status='AI недоступен'; $row.Reason='Не удалось подготовить AI-зависимости; установите Python 3.11+ и запустите анализ снова' }
       $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:FolderBox.IsEnabled=$true; $script:BrowseButton.IsEnabled=$true; $script:DeleteButton.IsEnabled=$false; $script:Progress.IsIndeterminate=$false
-      Set-Status 'Не удалось подготовить AI-модуль.'; return
+      $reportPath=Save-AnalysisReport; Set-Status ('Не удалось подготовить AI-модуль. Отчёт: ' + $reportPath); return
     }
     $s.VisionMode='worker'; Start-VisionAnalysis; return
   }
@@ -607,7 +636,7 @@ $script:VisionTimer.Add_Tick({
     $s.VisionComplete=$false; $s.Running=$false; $s.Complete=$false
     foreach ($row in $s.Rows) { $row.DeleteCandidate=$false; $row.Status='AI не завершён'; $row.Reason='Удаление заблокировано: ' + $_.Exception.Message }
     $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:FolderBox.IsEnabled=$true; $script:BrowseButton.IsEnabled=$true; $script:DeleteButton.IsEnabled=$false; $script:Progress.IsIndeterminate=$false
-    Set-Status ('AI-анализ не завершён: ' + $_.Exception.Message)
+    $reportPath=Save-AnalysisReport; Set-Status ('AI не завершён. Отчёт сохранён: ' + $reportPath)
   } finally { Remove-Item -LiteralPath $s.VisionManifest,$s.VisionOutput -Force -ErrorAction SilentlyContinue }
 })
 
@@ -726,16 +755,18 @@ $script:ReportGrid.Add_SelectionChanged({
 })
 
 $script:ReportGrid.Add_CellEditEnding({
-  [void]$script:Window.Dispatcher.BeginInvoke([Action]{ Update-ReportSummary })
+  [void]$script:Window.Dispatcher.BeginInvoke([Action]{ Update-ReportSummary; Save-AnalysisReport | Out-Null })
 })
 
 $script:KeepSelectedButton.Add_Click({
   foreach ($row in @($script:ReportGrid.SelectedItems)) { $row.DeleteCandidate = $false; if ($row.Status -notlike 'Защищён*') { $row.Status = 'Оставить'; $row.Reason = 'Снята отметка на удаление пользователем' } }
+  Save-AnalysisReport | Out-Null
   $script:ReportGrid.Items.Refresh(); $n = @($script:State.Rows | Where-Object DeleteCandidate).Count; $script:CountText.Text = "Файлов: $($script:State.Rows.Count) · отмечено: $n · защищено XMP: $(@($script:State.Rows | Where-Object HasXmp).Count)"; $script:DeleteButton.IsEnabled = $n -gt 0
 })
 
 $script:ClearMarksButton.Add_Click({
   foreach ($row in $script:State.Rows) { $row.DeleteCandidate = $false; if ($row.Status -in @('Точный дубль','Вариант серии')) { $row.Status = 'Оставить'; $row.Reason = 'Отметка снята пользователем' } }
+  Save-AnalysisReport | Out-Null
   $script:ReportGrid.Items.Refresh(); $script:DeleteButton.IsEnabled = $false; $script:CountText.Text = "Файлов: $($script:State.Rows.Count) · отмечено: 0 · защищено XMP: $(@($script:State.Rows | Where-Object HasXmp).Count)"
 })
 
@@ -792,7 +823,8 @@ $script:DeleteButton.Add_Click({
   $script:ReportGrid.Items.Refresh(); $remaining = @($script:State.Rows | Where-Object DeleteCandidate).Count; $script:DeleteButton.IsEnabled = $remaining -gt 0
   Update-CacheButton
   $script:CountText.Text = "Удалено: $deleted · пропущено/ошибка: $skipped · освобождено: $([math]::Round($freed/1MB,1)) МБ"
-  Set-Status 'Обработка завершена.'
+  $reportPath=Save-AnalysisReport
+  if ($reportPath) { Set-Status ('Обработка завершена. Отчёт обновлён: ' + $reportPath) } else { Set-Status 'Обработка завершена; не удалось обновить CSV-отчёт.' }
   [System.Windows.MessageBox]::Show("Удалено: $deleted`nПропущено или ошибка: $skipped`nОсвобождено: $([math]::Round($freed/1MB,1)) МБ",'Результат') | Out-Null
 })
 

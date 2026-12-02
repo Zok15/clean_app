@@ -12,8 +12,6 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Globalization;
 using System.Security.Cryptography;
-using System.Windows.Data;
-using System.Windows.Media.Imaging;
 
 public sealed class CleanPreviewResult {
   public string PreviewPath;
@@ -226,27 +224,9 @@ public static class CleanPhotoCore {
   }
 }
 
-public sealed class CleanPreviewPathConverter : IValueConverter {
-  public object Convert(object value, Type targetType, object parameter, CultureInfo culture) {
-    string path = value as string;
-    if (String.IsNullOrEmpty(path) || !File.Exists(path)) return null;
-    try {
-      BitmapImage bitmap = new BitmapImage();
-      bitmap.BeginInit();
-      bitmap.CacheOption = BitmapCacheOption.OnLoad;
-      bitmap.DecodePixelWidth = 164;
-      bitmap.UriSource = new Uri(Path.GetFullPath(path), UriKind.Absolute);
-      bitmap.EndInit();
-      bitmap.Freeze();
-      return bitmap;
-    } catch { return null; }
-  }
-  public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) { return Binding.DoNothing; }
-}
 '@
 
-$wpfReferences = @([Windows.Media.Imaging.BitmapImage].Assembly.Location,[Windows.Data.Binding].Assembly.Location,[Windows.FrameworkElementFactory].Assembly.Location,[Windows.DependencyObject].Assembly.Location,[Windows.Markup.XamlReader].Assembly.Location,[System.Windows.Markup.IUriContext].Assembly.Location) | Select-Object -Unique
-Add-Type -TypeDefinition $coreSource -ReferencedAssemblies (@('System.dll','System.Drawing.dll','System.Core.dll') + $wpfReferences)
+Add-Type -TypeDefinition $coreSource -ReferencedAssemblies 'System.dll','System.Drawing.dll','System.Core.dll'
 
 $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Clean Photos" Height="760" Width="1220" MinHeight="620" MinWidth="980" WindowStartupLocation="CenterScreen" Background="#F4F6F8" FontFamily="Segoe UI">
@@ -296,7 +276,7 @@ $xaml = @'
       <DataGrid x:Name="ReportGrid" Grid.Column="0" AutoGenerateColumns="False" IsReadOnly="False" CanUserAddRows="False" SelectionMode="Extended" SelectionUnit="FullRow" HeadersVisibility="Column" GridLinesVisibility="Horizontal" Background="White" RowHeight="66" EnableRowVirtualization="True">
         <DataGrid.Columns>
           <DataGridTemplateColumn Header="Превью" Width="94" IsReadOnly="True">
-            <DataGridTemplateColumn.CellTemplate><DataTemplate><Image Source="{Binding PreviewPath}" Width="82" Height="56" Stretch="Uniform"/></DataTemplate></DataGridTemplateColumn.CellTemplate>
+            <DataGridTemplateColumn.CellTemplate><DataTemplate><Image Source="{Binding PreviewSource}" Width="82" Height="56" Stretch="Uniform"/></DataTemplate></DataGridTemplateColumn.CellTemplate>
           </DataGridTemplateColumn>
           <DataGridCheckBoxColumn Header="Удалить" Binding="{Binding DeleteCandidate, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="60"/>
           <DataGridTextColumn Header="Статус" Binding="{Binding Status}" Width="115" IsReadOnly="True"/>
@@ -330,16 +310,6 @@ $reader = New-Object System.Xml.XmlNodeReader ([xml]$xaml)
 $script:Window = [Windows.Markup.XamlReader]::Load($reader)
 $names = 'FolderBox RecentFoldersCombo BrowseButton RecurseCheck RawCheck JpegCheck OtherCheck ExactCheck SeriesCheck BlurCheck FaceEyesCheck BirdEyesCheck StrictCombo PermanentCheck EmptyFoldersCheck AnalyzeButton StopButton SaveButton Progress StatusText ReportGrid PreviewImage DetailText KeepSelectedButton ClearMarksButton ClearCacheButton CountText DeleteButton'.Split(' ')
 foreach ($name in $names) { Set-Variable -Scope Script -Name $name -Value $script:Window.FindName($name) }
-$previewFactory = [Windows.FrameworkElementFactory]::new([Windows.Controls.Image])
-$previewFactory.SetValue([Windows.Controls.Image]::WidthProperty,[double]82)
-$previewFactory.SetValue([Windows.Controls.Image]::HeightProperty,[double]56)
-$previewFactory.SetValue([Windows.Controls.Image]::StretchProperty,[Windows.Media.Stretch]::Uniform)
-$previewBinding = New-Object Windows.Data.Binding('PreviewPath')
-$previewBinding.Converter = New-Object CleanPreviewPathConverter
-$previewFactory.SetBinding([Windows.Controls.Image]::SourceProperty,$previewBinding)
-$previewTemplate = New-Object Windows.DataTemplate
-$previewTemplate.VisualTree = $previewFactory
-$script:ReportGrid.Columns[0].CellTemplate = $previewTemplate
 $script:CacheRoot = Join-Path $env:LOCALAPPDATA 'CleanPhotos\PreviewCache'
 $script:CacheIndexPath = Join-Path $env:LOCALAPPDATA 'CleanPhotos\CacheIndex.json'
 $script:LegacyRecentPath = Join-Path $env:LOCALAPPDATA 'CleanPhotos\Settings.json'
@@ -355,6 +325,19 @@ $script:CacheScanTimer = New-Object Windows.Threading.DispatcherTimer
 $script:CacheScanTimer.Interval = [TimeSpan]::FromMilliseconds(15)
 
 function Set-Status([string]$text) { $script:StatusText.Text = $text }
+
+function New-PreviewBitmap([string]$path) {
+  if ([string]::IsNullOrWhiteSpace($path) -or !(Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+  try {
+    $bitmap=New-Object Windows.Media.Imaging.BitmapImage
+    $bitmap.BeginInit()
+    $bitmap.CacheOption=[Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+    $bitmap.DecodePixelWidth=164
+    $bitmap.UriSource=[Uri]([IO.Path]::GetFullPath($path))
+    $bitmap.EndInit(); $bitmap.Freeze()
+    return $bitmap
+  } catch { return $null }
+}
 
 function Write-AppError([string]$stage, $errorRecord) {
   if ($errorRecord -is [System.Exception]) { $message = $errorRecord.Message; $stack = $errorRecord.StackTrace }
@@ -551,7 +534,7 @@ $script:CacheScanTimer.Add_Tick({
         $reason=if($hasXmp){'Найден одноимённый .xmp; исходник защищён'}else{'Превью и метрики загружены из кэша; рекомендации обновятся при запуске анализа'}
         $scan.Rows.Add([pscustomobject]@{
           Path=$file;Name=$info.Name;Directory=$info.DirectoryName;Extension=$info.Extension;Kind=(Get-ExtensionKind $info.Extension)
-          Length=$info.Length;LastWriteTime=$info.LastWriteTime;PreviewPath=$result.PreviewPath
+          Length=$info.Length;LastWriteTime=$info.LastWriteTime;PreviewPath=$result.PreviewPath;PreviewSource=(New-PreviewBitmap $result.PreviewPath)
           Sharpness=[double]$result.Sharpness;SharpnessText=('{0:N1}' -f $result.Sharpness)
           Width=$result.Width;Height=$result.Height;PerceptualHash=[UInt64]$result.PerceptualHash;CaptureTime=$result.CaptureTime
           HasXmp=$hasXmp;QuickHash=$quickHash;CacheKey=$cacheKey;CacheMetadataPath=$result.CacheMetadataPath;CacheHit=$true
@@ -833,14 +816,14 @@ $script:Timer.Add_Tick({
     if ($hasXmp) { $why = 'Найден одноимённый .xmp; исходник не предлагается к удалению' }
     $s.Results.Add([pscustomobject]@{
       Path=$file; Name=$info.Name; Directory=$info.DirectoryName; Extension=$info.Extension; Kind=$kind
-      Length=$info.Length; LastWriteTime=$info.LastWriteTime; PreviewPath=$result.PreviewPath
+      Length=$info.Length; LastWriteTime=$info.LastWriteTime; PreviewPath=$result.PreviewPath; PreviewSource=(New-PreviewBitmap $result.PreviewPath)
       Sharpness=[double]$result.Sharpness; SharpnessText=if($result.PreviewPath){'{0:N1}' -f $result.Sharpness}else{'—'}
       Width=$result.Width; Height=$result.Height; PerceptualHash=[UInt64]$result.PerceptualHash; CaptureTime=$capture
       HasXmp=$hasXmp; QuickHash=$quickHash; CacheKey=$cacheKey; CacheMetadataPath=$result.CacheMetadataPath; CacheHit=[bool]$result.CacheHit
       Status=$status; Reason=$why; DeleteCandidate=$false; GroupLabel=''; FileHash=''
     })
   } catch {
-    $s.Results.Add([pscustomobject]@{Path=$file;Name=[IO.Path]::GetFileName($file);Directory=[IO.Path]::GetDirectoryName($file);Extension=[IO.Path]::GetExtension($file);Kind='';Length=0;LastWriteTime=[datetime]::MinValue;PreviewPath='';Sharpness=0;SharpnessText='—';Width=0;Height=0;PerceptualHash=[UInt64]0;CaptureTime=$null;HasXmp=$false;QuickHash='';CacheKey='';CacheMetadataPath='';CacheHit=$false;Status='Ошибка чтения';Reason=$_.Exception.Message;DeleteCandidate=$false;GroupLabel='';FileHash=''})
+    $s.Results.Add([pscustomobject]@{Path=$file;Name=[IO.Path]::GetFileName($file);Directory=[IO.Path]::GetDirectoryName($file);Extension=[IO.Path]::GetExtension($file);Kind='';Length=0;LastWriteTime=[datetime]::MinValue;PreviewPath='';PreviewSource=$null;Sharpness=0;SharpnessText='—';Width=0;Height=0;PerceptualHash=[UInt64]0;CaptureTime=$null;HasXmp=$false;QuickHash='';CacheKey='';CacheMetadataPath='';CacheHit=$false;Status='Ошибка чтения';Reason=$_.Exception.Message;DeleteCandidate=$false;GroupLabel='';FileHash=''})
   }
   $script:Progress.Value = $s.Index
   $cacheNote = if ($s.Results.Count -gt 0 -and $s.Results[$s.Results.Count - 1].CacheHit) { ' · кэш' } else { '' }

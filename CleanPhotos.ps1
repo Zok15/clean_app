@@ -455,6 +455,52 @@ function Get-FileNumber([string]$name) {
   return $null
 }
 
+function Show-CachedFolderRows([string]$root) {
+  try {
+    $root = [IO.Path]::GetFullPath($root)
+    $kinds = @()
+    if ($script:RawCheck.IsChecked) { $kinds += 'RAW' }
+    if ($script:JpegCheck.IsChecked) { $kinds += 'JPEG' }
+    if ($script:OtherCheck.IsChecked) { $kinds += 'OTHER' }
+    $search = if ($script:RecurseCheck.IsChecked) { [IO.SearchOption]::AllDirectories } else { [IO.SearchOption]::TopDirectoryOnly }
+    $rows = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
+    foreach ($file in [IO.Directory]::EnumerateFiles($root,'*',$search)) {
+      $info = Get-Item -LiteralPath $file
+      $kind = Get-ExtensionKind $info.Extension
+      if (!$kind -or $kinds -notcontains $kind) { continue }
+      $quickHash = ''
+      try { $quickHash = [CleanPhotoCore]::QuickFingerprint($file) } catch { continue }
+      $cacheKey = Get-CacheKey $file $info $quickHash
+      $result = Read-CachedAnalysis $cacheKey
+      if (!$result) { continue }
+      $hasXmp = Test-HasXmp $file
+      $status = if ($hasXmp) { 'Защищён XMP' } else { 'В кэше' }
+      $reason = if ($hasXmp) { 'Найден одноимённый .xmp; исходник защищён' } else { 'Превью и метрики загружены из кэша; рекомендации обновятся при запуске анализа' }
+      $rows.Add([pscustomobject]@{
+        Path=$file;Name=$info.Name;Directory=$info.DirectoryName;Extension=$info.Extension;Kind=$kind
+        Length=$info.Length;LastWriteTime=$info.LastWriteTime;PreviewPath=$result.PreviewPath
+        Sharpness=[double]$result.Sharpness;SharpnessText=('{0:N1}' -f $result.Sharpness)
+        Width=$result.Width;Height=$result.Height;PerceptualHash=[UInt64]$result.PerceptualHash;CaptureTime=$result.CaptureTime
+        HasXmp=$hasXmp;QuickHash=$quickHash;CacheKey=$cacheKey;CacheMetadataPath=$result.CacheMetadataPath;CacheHit=$true
+        Status=$status;Reason=$reason;DeleteCandidate=$false;GroupLabel='';FileHash=''
+      })
+    }
+    $script:ReportGrid.ItemsSource=$rows
+    $script:ReportGrid.IsReadOnly=$true
+    $script:State=@{Root=$root;Rows=$rows;Results=$rows;Running=$false;Complete=$false;IsCachedPreview=$true}
+    $script:PreviewImage.Source=$null; $script:DetailText.Text=''
+    $script:DeleteButton.IsEnabled=$false; $script:SaveButton.IsEnabled=($rows.Count -gt 0)
+    $script:KeepSelectedButton.IsEnabled=$false; $script:ClearMarksButton.IsEnabled=$false
+    $script:Progress.IsIndeterminate=$false; $script:Progress.Value=0
+    $script:CountText.Text="Кэш: найдено превью и метрик для $($rows.Count) файлов"
+    if ($rows.Count -gt 0) { Set-Status ("Показан кэш: {0}. Нажмите «Начать анализ», чтобы обновить рекомендации." -f $rows.Count) }
+    else { Set-Status 'Для этой папки подходящий кэш не найден. Нажмите «Начать анализ».' }
+  } catch {
+    $message = Write-AppError 'load-folder-cache' $_
+    Set-Status ('Не удалось показать кэш папки: ' + $message)
+  }
+}
+
 function Save-AnalysisReport {
   if (!$script:State -or !$script:State.Rows) { return $null }
   try {
@@ -733,7 +779,10 @@ $script:BrowseButton.Add_Click({
   $dialog.Description = 'Выберите папку с фотографиями'
   $dialog.ShowNewFolderButton = $false
   if ($script:FolderBox.Text -and (Test-Path -LiteralPath $script:FolderBox.Text)) { $dialog.SelectedPath = $script:FolderBox.Text }
-  if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $script:FolderBox.Text = $dialog.SelectedPath }
+  if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    $script:FolderBox.Text = $dialog.SelectedPath
+    Show-CachedFolderRows $dialog.SelectedPath
+  }
 })
 
 $script:AnalyzeButton.Add_Click({

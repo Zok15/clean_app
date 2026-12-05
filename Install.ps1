@@ -7,7 +7,7 @@ $startLink = Join-Path $startMenu 'Clean Photos.lnk'
 $uninstallLink = Join-Path $startMenu 'Uninstall Clean Photos.lnk'
 
 New-Item -ItemType Directory -Force -Path $installRoot,$startMenu | Out-Null
-foreach ($fileName in @('CleanPhotos.ps1','VisionWorker.py','VisionSetup.ps1','Uninstall.ps1','README.md','THIRD_PARTY_NOTICES.md','LICENSE')) {
+foreach ($fileName in @('CleanPhotos.ps1','CleanPhotos.ico','VisionWorker.py','ClassicSeriesWorker.py','VisionSetup.ps1','Uninstall.ps1','README.md','THIRD_PARTY_NOTICES.md','LICENSE')) {
   $filePath = Join-Path $source $fileName
   if (Test-Path -LiteralPath $filePath -PathType Leaf) { Copy-Item -LiteralPath $filePath -Destination $installRoot -Force }
 }
@@ -20,7 +20,7 @@ $shortcut.TargetPath = $powershell
 $shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + $appPath + '"'
 $shortcut.WorkingDirectory = $installRoot
 $shortcut.Description = 'Анализ и очистка фотографий'
-$shortcut.IconLocation = $powershell + ',0'
+$shortcut.IconLocation = (Join-Path $installRoot 'CleanPhotos.ico') + ',0'
 $shortcut.Save()
 
 $remove = $shell.CreateShortcut($uninstallLink)

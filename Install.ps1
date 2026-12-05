@@ -1,34 +1,14 @@
 ﻿$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationFramework
-$source = $PSScriptRoot
-$installRoot = Join-Path $env:LOCALAPPDATA 'Programs\CleanPhotos'
-$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
-$startLink = Join-Path $startMenu 'Clean Photos.lnk'
-$uninstallLink = Join-Path $startMenu 'Uninstall Clean Photos.lnk'
-
-New-Item -ItemType Directory -Force -Path $installRoot,$startMenu | Out-Null
-foreach ($fileName in @('CleanPhotos.ps1','CleanPhotos.ico','VisionWorker.py','ClassicSeriesWorker.py','VisionSetup.ps1','Uninstall.ps1','README.md','THIRD_PARTY_NOTICES.md','LICENSE')) {
-  $filePath = Join-Path $source $fileName
-  if (Test-Path -LiteralPath $filePath -PathType Leaf) { Copy-Item -LiteralPath $filePath -Destination $installRoot -Force }
+$sourceRoot = $PSScriptRoot
+$installer = Join-Path $sourceRoot 'CleanPhotos-Setup.exe'
+if (!(Test-Path -LiteralPath $installer -PathType Leaf)) {
+  $installer = Join-Path $sourceRoot 'dist\CleanPhotos-Setup.exe'
 }
 
-$shell = New-Object -ComObject WScript.Shell
-$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$appPath = Join-Path $installRoot 'CleanPhotos.ps1'
-$shortcut = $shell.CreateShortcut($startLink)
-$shortcut.TargetPath = $powershell
-$shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + $appPath + '"'
-$shortcut.WorkingDirectory = $installRoot
-$shortcut.Description = 'Анализ и очистка фотографий'
-$shortcut.IconLocation = (Join-Path $installRoot 'CleanPhotos.ico') + ',0'
-$shortcut.Save()
+if (!(Test-Path -LiteralPath $installer -PathType Leaf)) {
+  & (Join-Path $sourceRoot 'Build-Installer.ps1')
+  $installer = Join-Path $sourceRoot 'dist\CleanPhotos-Setup.exe'
+}
 
-$remove = $shell.CreateShortcut($uninstallLink)
-$remove.TargetPath = $powershell
-$remove.Arguments = '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + (Join-Path $installRoot 'Uninstall.ps1') + '"'
-$remove.WorkingDirectory = $installRoot
-$remove.Description = 'Удалить Clean Photos'
-$remove.IconLocation = $powershell + ',0'
-$remove.Save()
-
-[System.Windows.MessageBox]::Show("Установка завершена.`nПриложение появится в меню «Пуск» как Clean Photos.",'Clean Photos',[System.Windows.MessageBoxButton]::OK,[System.Windows.MessageBoxImage]::Information) | Out-Null
+if (!(Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'Не найден установщик CleanPhotos-Setup.exe.' }
+Start-Process -FilePath $installer

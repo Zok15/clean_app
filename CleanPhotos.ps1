@@ -78,10 +78,16 @@ public sealed class CleanPhotoFolderScope {
 public sealed class CleanPhotoFolderScanRequest {
   public CleanPhotoFolderScope[] Scopes;
   public string[] Kinds;
+  public DateTime? DateFrom;
+  public DateTime? DateTo;
+  public double? MinSizeMB;
+  public double? MaxSizeMB;
 }
 
 public sealed class CleanPhotoFolderScanResult {
   public string[] Files;
+  public int CandidateFiles;
+  public int FilteredFiles;
   public int ScannedDirectories;
   public int SkippedDirectories;
   public string[] ErrorSamples;
@@ -138,8 +144,26 @@ public static class CleanPhotoFolderScanner {
           try {
             foreach(string file in Directory.EnumerateFiles(directory,"*",SearchOption.TopDirectoryOnly)) {
               if (bg.CancellationPending) { e.Cancel=true; return; }
+              if (clock.ElapsedMilliseconds>=350) { bg.ReportProgress(0,result.ScannedDirectories.ToString()+"|"+directory); clock.Restart(); }
               string kind=GetKind(file);
-              if (kind!=null && kinds.Contains(kind)) files.Add(file);
+              if (kind==null || !kinds.Contains(kind)) continue;
+              result.CandidateFiles++;
+              try {
+                var info=new FileInfo(file);
+                double sizeMB=(double)info.Length/(1024.0*1024.0);
+                if ((request.MinSizeMB.HasValue && sizeMB<request.MinSizeMB.Value) || (request.MaxSizeMB.HasValue && sizeMB>request.MaxSizeMB.Value)) { result.FilteredFiles++; continue; }
+                if (request.DateFrom.HasValue || request.DateTo.HasValue) {
+                  DateTime date=info.LastWriteTime;
+                  DateTime? capture=CleanPhotoCore.ReadCaptureTimeFromFile(file,kind=="RAW");
+                  if (capture.HasValue) date=capture.Value;
+                  date=date.Date;
+                  if ((request.DateFrom.HasValue && date<request.DateFrom.Value.Date) || (request.DateTo.HasValue && date>request.DateTo.Value.Date)) { result.FilteredFiles++; continue; }
+                }
+                files.Add(file);
+              } catch {
+                if (request.DateFrom.HasValue || request.DateTo.HasValue || request.MinSizeMB.HasValue || request.MaxSizeMB.HasValue) result.FilteredFiles++;
+                else files.Add(file);
+              }
             }
           } catch(UnauthorizedAccessException) { skipped.Add(directory); if(errors.Count<8) errors.Add(directory); }
             catch(IOException) { skipped.Add(directory); if(errors.Count<8) errors.Add(directory); }
@@ -395,6 +419,14 @@ public static class CleanPhotoCore {
     return null;
   }
 
+  public static DateTime? ReadCaptureTimeFromFile(string path, bool raw) {
+    try {
+      using (Image image = raw ? FindRawPreview(path) : Image.FromFile(path)) {
+        return image == null ? (DateTime?)null : ReadCaptureTime(image);
+      }
+    } catch { return null; }
+  }
+
   private static Bitmap Resize(Image image, int maxWidth) {
     double scale = Math.Min(1.0, maxWidth / (double)image.Width);
     int width = Math.Max(1, (int)Math.Round(image.Width * scale));
@@ -480,6 +512,7 @@ public static class CleanPhotoCore {
 public sealed class CleanPhotoRow : INotifyPropertyChanged {
   public event PropertyChangedEventHandler PropertyChanged;
   private object previewImage;
+  private bool selected;
   public object Path { get; set; }
   public object Name { get; set; }
   public object Directory { get; set; }
@@ -510,6 +543,10 @@ public sealed class CleanPhotoRow : INotifyPropertyChanged {
   public object CacheMetadataPath { get; set; }
   public object CacheHit { get; set; }
   public object Status { get; set; }
+  public bool Selected {
+    get { return selected; }
+    set { if (selected != value) { selected = value; var handler = PropertyChanged; if (handler != null) handler(this, new PropertyChangedEventArgs("Selected")); } }
+  }
   public object Reason { get; set; }
   public object DeleteCandidate { get; set; }
   public object GroupLabel { get; set; }
@@ -608,20 +645,37 @@ $xaml = @'
       <Grid.ColumnDefinitions><ColumnDefinition Width="2.1*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="1*"/></Grid.ColumnDefinitions>
       <Grid Grid.Column="0">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-        <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,5">
-          <TextBlock Text="Показать:" VerticalAlignment="Center" Margin="2,0,7,0"/>
-          <ComboBox x:Name="ReportFilter" Width="175" SelectedIndex="0" SelectedValuePath="Tag" ToolTip="Фильтр по решению об удалении">
-            <ComboBoxItem Content="Все фотографии" Tag="All"/>
-            <ComboBoxItem Content="Отмеченные на удаление" Tag="Delete"/>
-            <ComboBoxItem Content="Оставляемые" Tag="Keep"/>
-          </ComboBox>
-        </StackPanel>
+        <WrapPanel Grid.Row="0" Margin="0,0,0,5" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Margin="2,0,9,3"><TextBlock Text="Формат:" VerticalAlignment="Center" Margin="0,0,5,0"/><ComboBox x:Name="FormatFilter" Width="112" SelectedIndex="0" SelectedValuePath="Tag" IsEnabled="False" ToolTip="Фильтр списка доступен после анализа"><ComboBoxItem Content="Все форматы" Tag="All"/><ComboBoxItem Content="RAW" Tag="RAW"/><ComboBoxItem Content="JPEG" Tag="JPEG"/><ComboBoxItem Content="Другие" Tag="OTHER"/></ComboBox></StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,0,9,3"><TextBlock Text="Вердикт:" VerticalAlignment="Center" Margin="0,0,5,0"/><ComboBox x:Name="ReportFilter" Width="205" SelectedIndex="0" SelectedValuePath="Tag" IsEnabled="False" ToolTip="Фильтр списка доступен после анализа"><ComboBoxItem Content="Все" Tag="All"/><ComboBoxItem Content="Отмеченные на удаление" Tag="Delete"/><ComboBoxItem Content="Смаз" Tag="Blur"/><ComboBoxItem Content="Точный дубль" Tag="ExactDuplicate"/><ComboBoxItem Content="Кадр из похожей серии" Tag="Series"/><ComboBoxItem Content="Нерезкие глаза" Tag="Eyes"/><ComboBoxItem Content="Другие причины удаления" Tag="OtherDelete"/><ComboBoxItem Content="Оставляемые" Tag="Keep"/><ComboBoxItem Content="Защищённые" Tag="Protected"/><ComboBoxItem Content="Требуют проверки" Tag="Review"/></ComboBox></StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,0,9,3"><TextBlock Text="Дата с:" VerticalAlignment="Center" Margin="0,0,4,0"/><DatePicker x:Name="DateFromFilter" Width="112" SelectedDateFormat="Short" ToolTip="Ограничивает анализ и список. Сначала используется дата съёмки, затем дата изменения файла"/></StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,0,9,3"><TextBlock Text="по:" VerticalAlignment="Center" Margin="0,0,4,0"/><DatePicker x:Name="DateToFilter" Width="112" SelectedDateFormat="Short" ToolTip="Включительная дата; ограничивает анализ и список"/></StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,0,9,3"><TextBlock Text="Размер, МБ:" VerticalAlignment="Center" Margin="0,0,4,0"/><TextBox x:Name="MinSizeFilter" Width="58" Padding="3" ToolTip="Минимальный размер; ограничивает анализ и список"/><TextBlock Text="—" VerticalAlignment="Center" Margin="3,0"/><TextBox x:Name="MaxSizeFilter" Width="58" Padding="3" ToolTip="Максимальный размер; ограничивает анализ и список"/></StackPanel>
+          <Button x:Name="ClearReportFiltersButton" Content="Сбросить" Padding="8,3" Margin="0,0,0,3" ToolTip="Очистить все фильтры"/>
+          <Button x:Name="SelectVisibleButton" Content="Выбрать показанные" Padding="8,3" Margin="6,0,0,3" ToolTip="Выбрать только строки, видимые при текущих фильтрах" IsEnabled="False"/>
+        </WrapPanel>
       <DataGrid x:Name="ReportGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="False" CanUserAddRows="False" SelectionMode="Single" SelectionUnit="FullRow" HeadersVisibility="Column" GridLinesVisibility="Horizontal" Background="White" RowHeight="66" EnableRowVirtualization="True" VirtualizingPanel.VirtualizationMode="Recycling" ScrollViewer.CanContentScroll="True" ScrollViewer.HorizontalScrollBarVisibility="Auto">
+        <DataGrid.Resources>
+          <Style TargetType="DataGridRow">
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="Foreground" Value="#17212B"/>
+            <Style.Triggers>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter Property="Background" Value="#E5F1F8"/>
+                <Setter Property="Foreground" Value="#17212B"/>
+              </Trigger>
+            </Style.Triggers>
+          </Style>
+        </DataGrid.Resources>
         <DataGrid.Columns>
           <DataGridTemplateColumn Header="Превью" Width="94" IsReadOnly="True">
             <DataGridTemplateColumn.CellTemplate><DataTemplate><Image Source="{Binding PreviewImage}" Width="82" Height="56" Stretch="Uniform"/></DataTemplate></DataGridTemplateColumn.CellTemplate>
           </DataGridTemplateColumn>
-          <DataGridCheckBoxColumn Header="Удалить" Binding="{Binding DeleteCandidate, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="60"/>
+          <DataGridTemplateColumn Header="Выбрать" Width="64" IsReadOnly="True">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate><CheckBox IsChecked="{Binding Selected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" IsThreeState="False" HorizontalAlignment="Center" VerticalAlignment="Center" Focusable="False"/></DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
           <DataGridTextColumn Header="Статус" Binding="{Binding Status}" Width="115" IsReadOnly="True"/>
           <DataGridTextColumn Header="Файл" Binding="{Binding Name}" Width="170" IsReadOnly="True"/>
           <DataGridTextColumn Header="Оценка резкости" Binding="{Binding SharpnessText}" Width="105" IsReadOnly="True"/>
@@ -632,18 +686,20 @@ $xaml = @'
       <Border Grid.Column="2" Background="White" BorderBrush="#D8DEE5" BorderThickness="1" Padding="8">
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-          <Border Background="#E9EDF1" ClipToBounds="True"><Image x:Name="PreviewImage" Stretch="Uniform"/></Border>
+          <Border Background="#E9EDF1" ClipToBounds="True"><Image x:Name="PreviewImage" Stretch="Uniform" Cursor="Hand" ToolTip="Дважды щёлкните, чтобы открыть крупное превью"/></Border>
           <TextBox x:Name="DetailText" Grid.Row="1" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" BorderThickness="0" Padding="4" MinHeight="95"/>
         </Grid>
       </Border>
     </Grid>
     <DockPanel Grid.Row="4" Margin="0,10,0,0" LastChildFill="False">
       <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
-        <Button x:Name="ClearMarksButton" Content="Снять все отметки" Padding="12,6" IsEnabled="False" Margin="0,0,8,0"/>
+        <Button x:Name="ClearMarksButton" Content="Снять выбор" Padding="12,6" IsEnabled="False" Margin="0,0,8,0"/>
+        <Button x:Name="CopySelectedButton" Content="Копировать выбранные…" Padding="10,6" IsEnabled="False" Margin="0,0,8,0"/>
+        <Button x:Name="MoveSelectedButton" Content="Переместить выбранные…" Padding="10,6" IsEnabled="False" Margin="0,0,8,0"/>
         <Button x:Name="RestoreButton" Content="Восстановить…" Padding="9,6" Margin="8,0,0,0" IsEnabled="False" ToolTip="Восстановить удалённые файлы выбранной папки из Корзины Windows"/>
       </StackPanel>
       <TextBlock x:Name="CountText" Text="Отчёт ещё не сформирован." VerticalAlignment="Center" Margin="14,0,0,0" Foreground="#536273"/>
-      <Button x:Name="DeleteButton" DockPanel.Dock="Right" Content="Удалить отмеченные…" Padding="16,7" Background="#A33A3A" Foreground="White" FontWeight="SemiBold" IsEnabled="False"/>
+      <Button x:Name="DeleteButton" DockPanel.Dock="Right" Content="Удалить выбранные…" Padding="16,7" Background="#A33A3A" Foreground="White" FontWeight="SemiBold" IsEnabled="False"/>
     </DockPanel>
   </Grid>
 </Window>
@@ -651,7 +707,7 @@ $xaml = @'
 
 $reader = New-Object System.Xml.XmlNodeReader ([xml]$xaml)
 $script:Window = [Windows.Markup.XamlReader]::Load($reader)
-$names = 'FolderBox SelectedFolderText RestoreButton BrowseButton RawCheck JpegCheck OtherCheck AnalysisSettingsButton StorageSettingsButton ReportFilter AnalyzeButton StopButton Progress StatusText ReportGrid PreviewImage DetailText ClearMarksButton CountText DeleteButton'.Split(' ')
+$names = 'FolderBox SelectedFolderText RestoreButton BrowseButton RawCheck JpegCheck OtherCheck AnalysisSettingsButton StorageSettingsButton FormatFilter ReportFilter DateFromFilter DateToFilter MinSizeFilter MaxSizeFilter ClearReportFiltersButton SelectVisibleButton AnalyzeButton StopButton Progress StatusText ReportGrid PreviewImage DetailText ClearMarksButton CopySelectedButton MoveSelectedButton CountText DeleteButton'.Split(' ')
 foreach ($name in $names) { Set-Variable -Scope Script -Name $name -Value $script:Window.FindName($name) }
 $script:ClearCacheButton = $null
 $script:StorageCacheSizeText = $null
@@ -730,6 +786,23 @@ function Get-PreviewBitmap([string]$path) {
   } catch { return $null }
 }
 
+function Show-LargePreview($row) {
+  if(!$row){return}
+  $bitmap=$script:PreviewImage.Source
+  if(!$bitmap -and $row.PreviewPath){$bitmap=Get-PreviewBitmap ([string]$row.PreviewPath)}
+  if(!$bitmap){return}
+  $workArea=[System.Windows.SystemParameters]::WorkArea
+  $previewWindow=New-Object System.Windows.Window
+  $previewWindow.Title="Просмотр — $($row.Name)"
+  $previewWindow.Owner=$script:Window
+  $previewWindow.WindowStartupLocation=[System.Windows.WindowStartupLocation]::CenterOwner
+  $previewWindow.Width=[Math]::Max(480,[Math]::Min(1200,$workArea.Width*0.9))
+  $previewWindow.Height=[Math]::Max(360,[Math]::Min(900,$workArea.Height*0.9))
+  $previewWindow.Background=[System.Windows.Media.Brushes]::Black
+  $previewWindow.Content=New-Object System.Windows.Controls.Image -Property @{Source=$bitmap;Stretch=[System.Windows.Media.Stretch]::Uniform}
+  [void]$previewWindow.ShowDialog()
+}
+
 function New-ReportRow([hashtable]$values) {
   $row = New-Object CleanPhotoRow
   foreach ($key in $values.Keys) { $row.$key = $values[$key] }
@@ -795,14 +868,16 @@ if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
 
 function Update-ReportSummary {
   if (!$script:State -or !$script:State.Rows) { return }
-  $rows = @($script:State.Rows)
-  $marked = @($rows | Where-Object DeleteCandidate).Count
-  $protected = @($rows | Where-Object IsProcessingProtected).Count
-  $script:CountText.Text = "Файлов: $($rows.Count) · отмечено: $marked · защищено: $protected"
+  $rows=@($script:State.Rows);$visible=@(Get-VisibleReportRows)
+  $selectedVisible=@($visible|Where-Object Selected).Count
+  $protected=@($rows|Where-Object IsProcessingProtected).Count
+  $script:CountText.Text="Показано: $($visible.Count)/$($rows.Count) · выбрано: $selectedVisible · защищено: $protected"
   $optionsMatch=$false
   try { $optionsMatch=(Test-SameScanOptions $script:State.Options (Get-CurrentScanOptions)) } catch {}
-  $script:DeleteButton.IsEnabled = ($marked -gt 0 -and $script:State.Complete -and $optionsMatch)
+  $script:DeleteButton.IsEnabled = ($selectedVisible -gt 0 -and $script:State.Complete -and $optionsMatch -and !$script:State.Running)
+  $script:ClearMarksButton.IsEnabled=($selectedVisible -gt 0 -and !$script:State.Running)
   if ($script:State.Complete -and !$optionsMatch) { Set-Status 'Параметры изменились. Запустите анализ заново.' }
+  Update-TransferButtons
 }
 
 function Get-CurrentScanOptions {
@@ -889,23 +964,135 @@ function Show-AnalysisOptionsDialog {
   Set-Status 'Параметры анализа обновлены. Запустите анализ для применения.'
 }
 
-function Set-ReportRows($rows) {
-  $script:ReportFilter.SelectedIndex=0
-  $view=[System.Windows.Data.CollectionViewSource]::GetDefaultView($rows)
-  $view.Filter=[System.Predicate[object]]{
-    param($item)
-    switch ([string]$script:ReportFilter.SelectedValue) {
-      'Delete' { return [bool]$item.DeleteCandidate }
-      'Keep' { return ![bool]$item.DeleteCandidate }
-      default { return $true }
-    }
+function Test-ReportRowMatchesFilters($item) {
+  if(!$item){return $false}
+  $filters=$script:ReportFilterState
+  if(!$filters){return $true}
+  if($filters.Format -ne 'All' -and [string]$item.Kind -ne [string]$filters.Format){return $false}
+  $isProtected=[bool]$item.IsProcessingProtected -or ([string]$item.Status -like 'Защищён*')
+  $needsReview=([string]$item.Status -in @('Проверить','Не удалось проверить файл','Превью недоступно','Ошибка чтения','Ошибка анализатора','Пропущен по тайм-ауту','Остановлено','Ошибка удаления','Файл не найден','Изменён после анализа'))
+  $reason=[string]$item.Reason;$group=[string]$item.GroupLabel;$status=[string]$item.Status
+  $isBlur=($status -eq 'Кандидат: смаз' -or $group -eq 'Смазанный кадр')
+  $isExactDuplicate=($status -eq 'Точный дубль' -or $group -eq 'Точный дубль' -or $reason -like 'Содержимое файла полностью совпадает с *')
+  $isSeries=($group -like 'Серия*' -or $reason -like '*кадр серии*' -or $reason -like '*серии*похож*')
+  $isEyes=($status -eq 'Нерезкие глаза' -or $group -like '*глаз*' -or $reason -like '*глаз*')
+  switch([string]$filters.Verdict){
+    'Delete' {if(!$item.DeleteCandidate){return $false}}
+    'Blur' {if(!$item.DeleteCandidate -or !$isBlur){return $false}}
+    'ExactDuplicate' {if(!$item.DeleteCandidate -or !$isExactDuplicate){return $false}}
+    'Series' {if(!$item.DeleteCandidate -or !$isSeries){return $false}}
+    'Eyes' {if(!$item.DeleteCandidate -or !$isEyes){return $false}}
+    'OtherDelete' {if(!$item.DeleteCandidate -or $isBlur -or $isExactDuplicate -or $isSeries -or $isEyes){return $false}}
+    'Protected' {if(!$isProtected){return $false}}
+    'Review' {if(!$needsReview){return $false}}
+    'Keep' {if($item.DeleteCandidate -or $isProtected -or $needsReview){return $false}}
   }
+  if($filters.DateFrom -or $filters.DateTo){
+    $rowDate=$item.CaptureTime
+    if(!$rowDate){$rowDate=$item.LastWriteTime}
+    if(!$rowDate){return $false}
+    try{if($rowDate -is [string]){$rowDate=[datetime]::Parse([string]$rowDate,[Globalization.CultureInfo]::CurrentCulture)}else{$rowDate=[datetime]$rowDate}}catch{return $false}
+    if($filters.DateFrom -and $rowDate.Date -lt $filters.DateFrom.Date){return $false}
+    if($filters.DateTo -and $rowDate.Date -gt $filters.DateTo.Date){return $false}
+  }
+  $sizeMb=([double]$item.Length)/1MB
+  if($null -ne $filters.MinSizeMB -and $sizeMb -lt [double]$filters.MinSizeMB){return $false}
+  if($null -ne $filters.MaxSizeMB -and $sizeMb -gt [double]$filters.MaxSizeMB){return $false}
+  return $true
+}
+
+function Get-VisibleReportRows {
+  $visible=New-Object 'System.Collections.Generic.List[object]'
+  if($script:ReportView){foreach($item in $script:ReportView){$visible.Add($item)}}
+  elseif($script:State -and $script:State.Rows){foreach($item in $script:State.Rows){$visible.Add($item)}}
+  return $visible.ToArray()
+}
+
+function Update-TransferButtons {
+  $enabled=[bool]($script:State -and $script:State.Rows -and !$script:State.Running)
+  $visibleRows=@(Get-VisibleReportRows)
+  $count=0;foreach($row in $visibleRows){if($row.Selected){$count++}}
+  $script:SelectVisibleButton.IsEnabled=($enabled -and $visibleRows.Count -gt 0)
+  $script:CopySelectedButton.IsEnabled=($enabled -and $count -gt 0)
+  $script:MoveSelectedButton.IsEnabled=($enabled -and $count -gt 0)
+}
+
+function Get-VisibleSelectedRows {
+  return @(Get-VisibleReportRows|Where-Object Selected)
+}
+
+function Clear-DatePickerWatermark($picker) {
+  if(!$picker){return}
+  [void]$picker.ApplyTemplate()
+  $textBox=$picker.Template.FindName('PART_TextBox',$picker)
+  if(!$textBox){
+    $textBoxType=$picker.GetType().Assembly.GetType('System.Windows.Controls.Primitives.DatePickerTextBox')
+    if($textBoxType){$textBox=Find-VisualChildOfType $picker $textBoxType}
+  }
+  if(!$textBox){return}
+  $flags=[Reflection.BindingFlags]::Instance -bor [Reflection.BindingFlags]::NonPublic
+  $property=$textBox.GetType().GetProperty('Watermark',$flags)
+  if($property){try{$property.SetValue($textBox,'')}catch{}}
+}
+
+function Reset-ReportFilters {
+  $script:SuppressReportFilterEvents=$true
+  $script:FormatFilter.SelectedIndex=0;$script:ReportFilter.SelectedIndex=0
+  $script:DateFromFilter.SelectedDate=$null;$script:DateToFilter.SelectedDate=$null
+  $script:MinSizeFilter.Text='';$script:MaxSizeFilter.Text=''
+  $script:MinSizeFilter.BorderBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#AAB4BE')
+  $script:MaxSizeFilter.BorderBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#AAB4BE')
+  $script:DateFromFilter.BorderBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#AAB4BE')
+  $script:DateToFilter.BorderBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#AAB4BE')
+  Clear-DatePickerWatermark $script:DateFromFilter;Clear-DatePickerWatermark $script:DateToFilter
+  $script:ReportFilterState=@{Format='All';Verdict='All';DateFrom=$null;DateTo=$null;MinSizeMB=$null;MaxSizeMB=$null}
+  $script:ReportFiltersValid=$true
+  $script:SuppressReportFilterEvents=$false
+}
+
+function Read-SizeFilterValue($textBox) {
+  $text=[string]$textBox.Text
+  if([string]::IsNullOrWhiteSpace($text)){return [pscustomobject]@{Valid=$true;Value=$null}}
+  $value=0.0
+  $valid=[double]::TryParse($text.Trim(),[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::CurrentCulture,[ref]$value)
+  if(!$valid){$normalized=$text.Trim().Replace(',','.');$valid=[double]::TryParse($normalized,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$value)}
+  $valid=$valid -and $value -ge 0
+  return [pscustomobject]@{Valid=$valid;Value=$(if($valid){$value}else{$null})}
+}
+
+function Update-ReportFilters {
+  if($script:SuppressReportFilterEvents){return}
+  $script:ReportFiltersValid=$false
+  $min=Read-SizeFilterValue $script:MinSizeFilter;$max=Read-SizeFilterValue $script:MaxSizeFilter
+  $normalBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#AAB4BE')
+  $errorBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#D64545')
+  $script:MinSizeFilter.BorderBrush=if($min.Valid){$normalBrush}else{$errorBrush}
+  $script:MaxSizeFilter.BorderBrush=if($max.Valid){$normalBrush}else{$errorBrush}
+  if(!$min.Valid -or !$max.Valid){Set-Status 'Размер вводится числом в мегабайтах, например 10 или 1,5.';return}
+  if($null -ne $min.Value -and $null -ne $max.Value -and $min.Value -gt $max.Value){
+    $script:MinSizeFilter.BorderBrush=$errorBrush;$script:MaxSizeFilter.BorderBrush=$errorBrush
+    Set-Status 'Минимальный размер не может быть больше максимального.';return
+  }
+  $fromDate=$null;$toDate=$null
+  if($null -ne $script:DateFromFilter.SelectedDate){$fromDate=([datetime]$script:DateFromFilter.SelectedDate).Date}
+  if($null -ne $script:DateToFilter.SelectedDate){$toDate=([datetime]$script:DateToFilter.SelectedDate).Date}
+  if($fromDate -and $toDate -and $fromDate -gt $toDate){Set-Status 'Начальная дата не может быть позже конечной.';return}
+  $script:ReportFilterState=@{Format=[string]$script:FormatFilter.SelectedValue;Verdict=[string]$script:ReportFilter.SelectedValue;DateFrom=$fromDate;DateTo=$toDate;MinSizeMB=$min.Value;MaxSizeMB=$max.Value}
+  $script:ReportFiltersValid=$true
+  Refresh-ReportRows
+}
+
+function Set-ReportRows($rows) {
+  $view=[System.Windows.Data.CollectionViewSource]::GetDefaultView($rows)
+  $view.Filter=[System.Predicate[object]]{param($item) return (Test-ReportRowMatchesFilters $item)}
   $script:ReportView=$view
   $script:ReportGrid.ItemsSource=$view
 }
 
 function Refresh-ReportRows {
-  if ($script:ReportView) { $script:ReportView.Refresh() }
+  if($script:ReportView){$script:ReportView.Refresh()}
+  if($script:State -and $script:State.Rows){Update-ReportSummary}
+  Update-TransferButtons
 }
 
 function Set-ScanControlsEnabled([bool]$enabled) {
@@ -913,22 +1100,84 @@ function Set-ScanControlsEnabled([bool]$enabled) {
   foreach ($control in @($script:RawCheck,$script:JpegCheck,$script:OtherCheck,$script:AnalysisSettingsButton,$script:StorageSettingsButton)) { $control.IsEnabled=$enabled }
 }
 
+function Set-ReportFilterAvailability([bool]$hasResults,[bool]$busy=$false) {
+  if(!$hasResults){
+    $script:SuppressReportFilterEvents=$true;$script:FormatFilter.SelectedIndex=0;$script:ReportFilter.SelectedIndex=0;$script:SuppressReportFilterEvents=$false
+    if($script:ReportFilterState){$script:ReportFilterState.Format='All';$script:ReportFilterState.Verdict='All'}
+  }
+  $script:FormatFilter.IsEnabled=($hasResults -and !$busy)
+  $script:ReportFilter.IsEnabled=($hasResults -and !$busy)
+  foreach($control in @($script:DateFromFilter,$script:DateToFilter,$script:MinSizeFilter,$script:MaxSizeFilter,$script:ClearReportFiltersButton)){$control.IsEnabled=!$busy}
+  Update-TransferButtons
+}
+
 function Update-CacheScanSummary($scan,[bool]$completed=$false) {
   if (!$scan) { return }
   $marked=[int]$scan.DeleteMarked
   $protected=[int]$scan.Protected
+  $visible=@(Get-VisibleReportRows)
+  $markedVisible=@($visible|Where-Object DeleteCandidate).Count
   if ($completed) {
-    $script:CountText.Text="Файлы: $($scan.Rows.Count)/$($scan.Files.Count) · удалить: $marked · защищено: $protected · кэш: $($scan.CacheHits) · вердикты: $($scan.VerdictMatches)"
+    $script:CountText.Text="Показано: $($visible.Count)/$($scan.Rows.Count) · удалить в списке: $markedVisible (всего $marked) · защищено: $protected · кэш: $($scan.CacheHits)"
   } else {
-    $script:CountText.Text="Проверка: $($scan.Index)/$($scan.Files.Count) · список: $($scan.Rows.Count) · удалить: $marked · защищено: $protected · кэш: $($scan.CacheHits) · вердикты: $($scan.VerdictMatches)"
+    $script:CountText.Text="Проверка: $($scan.Index)/$($scan.Files.Count) · показано: $($visible.Count) · удалить в списке: $markedVisible · защищено: $protected · кэш: $($scan.CacheHits)"
   }
+}
+
+function Invoke-TransferSelectedFiles([ValidateSet('Copy','Move')][string]$operation) {
+  if(!$script:State -or $script:State.Running){Show-AppNotice 'Список недоступен' 'Дождитесь загрузки кеша или завершения анализа.';return}
+  $visiblePaths=@{};foreach($row in @(Get-VisibleReportRows)){$visiblePaths[[string]$row.Path]=$row}
+  $selected=@(Get-VisibleSelectedRows)
+  if(!$selected.Count){Show-AppNotice 'Ничего не выбрано' 'Выберите строки в списке. Для нескольких строк используйте Ctrl или Shift.';return}
+  $dialogXaml=@'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Папка назначения" Width="570" SizeToContent="Height" MinWidth="520" ResizeMode="NoResize" WindowStartupLocation="CenterOwner" Background="#F4F6F8" FontFamily="Segoe UI">
+  <StackPanel Margin="18">
+    <TextBlock x:Name="TransferHeading" FontSize="19" FontWeight="SemiBold" Foreground="#17212B" Margin="0,0,0,8"/>
+    <TextBlock x:Name="TransferCount" Foreground="#536273" Margin="0,0,0,12"/>
+    <TextBlock Text="Файлы с таким же именем будут пропущены, существующие файлы не перезаписываются." TextWrapping="Wrap" Foreground="#8A4B08" Margin="0,0,0,10"/>
+    <TextBlock Text="Папка назначения:" Margin="0,0,0,4"/>
+    <DockPanel Margin="0,0,0,14">
+      <Button x:Name="TransferBrowse" DockPanel.Dock="Right" Content="Выбрать или создать…" Padding="8,4" Margin="6,0,0,0"/>
+      <TextBox x:Name="TransferPath" Padding="5" VerticalContentAlignment="Center"/>
+    </DockPanel>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+      <Button Content="Отмена" IsCancel="True" IsDefault="True" MinWidth="90" Padding="12,6" Margin="0,0,8,0"/>
+      <Button x:Name="TransferConfirm" MinWidth="150" Padding="12,6"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+  $dialog=[Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$dialogXaml)));$dialog.Owner=$script:Window
+  $dialog.FindName('TransferHeading').Text=if($operation -eq 'Copy'){'Копировать выбранные файлы'}else{'Переместить выбранные файлы'}
+  $dialog.FindName('TransferCount').Text="Выбрано файлов: $($selected.Count). Будут обработаны только строки, видимые при текущих фильтрах."
+  $confirm=$dialog.FindName('TransferConfirm');$confirm.Content=if($operation -eq 'Copy'){'Копировать'}else{'Переместить'}
+  $dialog.FindName('TransferBrowse').Add_Click({$picker=New-Object System.Windows.Forms.FolderBrowserDialog;$picker.Description='Выберите папку назначения';$picker.ShowNewFolderButton=$true;$current=$dialog.FindName('TransferPath').Text.Trim();if($current -and (Test-Path -LiteralPath $current -PathType Container)){$picker.SelectedPath=$current};if($picker.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){$dialog.FindName('TransferPath').Text=$picker.SelectedPath};$picker.Dispose()})
+  $confirm.Add_Click({$path=$dialog.FindName('TransferPath').Text.Trim();if([string]::IsNullOrWhiteSpace($path) -or !(Test-Path -LiteralPath $path -PathType Container)){Show-AppNotice 'Папка не найдена' 'Выберите или создайте существующую папку назначения.';return};$dialog.Tag=$path;$dialog.DialogResult=$true;$dialog.Close()})
+  if($dialog.ShowDialog() -ne $true){return}
+  $destination=[string]$dialog.Tag
+  $verb=if($operation -eq 'Copy'){'скопировать'}else{'переместить'}
+  $answer=[System.Windows.MessageBox]::Show($script:Window,"$verb $($selected.Count) файлов в:`n$destination`n`nПродолжить?",'Подтверждение',[System.Windows.MessageBoxButton]::YesNo,[System.Windows.MessageBoxImage]::Question)
+  if($answer -ne [System.Windows.MessageBoxResult]::Yes){return}
+  $done=0;$skipped=0
+  foreach($row in $selected){
+    try{
+      if(!(Test-Path -LiteralPath $row.Path -PathType Leaf)){$skipped++;continue}
+      $target=Join-Path $destination ([IO.Path]::GetFileName([string]$row.Path))
+      if([string]::Equals([IO.Path]::GetFullPath([string]$row.Path),[IO.Path]::GetFullPath($target),[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $target)){$skipped++;continue}
+      if($operation -eq 'Copy'){Copy-Item -LiteralPath $row.Path -Destination $target -ErrorAction Stop}else{Move-Item -LiteralPath $row.Path -Destination $target -ErrorAction Stop;$row.Selected=$false;$row.DeleteCandidate=$false;$row.Status='Перемещён';$row.Reason='Перемещён пользователем в '+$destination}
+      $done++
+    }catch{$skipped++}
+  }
+  if($operation -eq 'Move' -and $script:State.Complete){Save-AnalysisReport|Out-Null}
+  Refresh-ReportRows;Update-ReportSummary
+  [System.Windows.MessageBox]::Show($script:Window,"Успешно: $done`nПропущено или ошибка: $skipped",'Результат',[System.Windows.MessageBoxButton]::OK,[System.Windows.MessageBoxImage]::Information)|Out-Null
 }
 
 function Show-DeleteDialog($marked,[long]$totalBytes,[bool]$allowEmptyFolders) {
   $dialogXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Подтверждение удаления" Width="480" SizeToContent="Height" ResizeMode="NoResize" WindowStartupLocation="CenterOwner" Background="#F4F6F8" FontFamily="Segoe UI">
   <StackPanel Margin="20" Width="440">
-    <TextBlock Text="Удалить отмеченные фотографии?" FontSize="19" FontWeight="SemiBold" Foreground="#17212B" Margin="0,0,0,7"/>
+    <TextBlock Text="Удалить выбранные фотографии из текущего списка?" FontSize="19" FontWeight="SemiBold" Foreground="#17212B" Margin="0,0,0,7"/>
     <TextBlock x:Name="DeleteSummary" Foreground="#536273" Margin="0,0,0,14"/>
     <TextBlock Text="При выборе Корзины Windows учитывайте её отдельный лимит на каждом диске. При заполнении Windows может окончательно удалить из неё старые файлы. Большой пакет не гарантирует, что все файлы останутся доступными для восстановления." TextWrapping="Wrap" Foreground="#8A4B08" Margin="0,0,0,14"/>
     <GroupBox Header="Способ удаления" Padding="10" Margin="0,0,0,10">
@@ -940,14 +1189,14 @@ function Show-DeleteDialog($marked,[long]$totalBytes,[bool]$allowEmptyFolders) {
     <CheckBox x:Name="EmptyFoldersOption" Content="После удаления убрать пустые подпапки" Margin="0,0,0,14"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
       <Button Content="Отмена" IsCancel="True" IsDefault="True" MinWidth="90" Padding="12,6" Margin="0,0,8,0"/>
-      <Button x:Name="ConfirmDelete" Content="Удалить отмеченные" MinWidth="150" Padding="12,6" Background="#A33A3A" Foreground="White"/>
+      <Button x:Name="ConfirmDelete" Content="Удалить выбранные" MinWidth="150" Padding="12,6" Background="#A33A3A" Foreground="White"/>
     </StackPanel>
   </StackPanel>
 </Window>
 '@
   $reader=New-Object System.Xml.XmlNodeReader ([xml]$dialogXaml); $dialog=[Windows.Markup.XamlReader]::Load($reader); $dialog.Owner=$script:Window
   $summary=$dialog.FindName('DeleteSummary'); $recycle=$dialog.FindName('RecycleOption'); $permanent=$dialog.FindName('PermanentOption'); $empty=$dialog.FindName('EmptyFoldersOption')
-  $summary.Text=('Файлов: {0} · размер: {1:N2} ГБ. Файлы с маркерами обработки защищены.' -f $marked.Count,($totalBytes/1GB))
+  $summary.Text=('В текущем фильтре выбрано: {0} · размер: {1:N2} ГБ. Файлы с маркерами обработки защищены.' -f $marked.Count,($totalBytes/1GB))
   $empty.IsEnabled=$allowEmptyFolders
   $dialog.FindName('ConfirmDelete').Add_Click({ param($sender,$eventArgs); $ownerWindow=[Windows.Window]::GetWindow($sender); $ownerWindow.DialogResult=$true; $ownerWindow.Close() })
   if ($dialog.ShowDialog() -ne $true) { return $null }
@@ -1787,7 +2036,7 @@ function Get-FolderScanSignature($scopes,[string[]]$kinds) {
   return (($scopeParts -join '||')+'##'+(@($kinds)-join ','))
 }
 
-function New-FolderScanRequest($scopes,[string[]]$kinds) {
+function New-FolderScanRequest($scopes,[string[]]$kinds,$filters=$null) {
   $typedScopes=New-Object 'System.Collections.Generic.List[CleanPhotoFolderScope]'
   foreach($scope in @($scopes)){
     $entry=New-Object CleanPhotoFolderScope
@@ -1798,6 +2047,12 @@ function New-FolderScanRequest($scopes,[string[]]$kinds) {
   }
   $request=New-Object CleanPhotoFolderScanRequest
   $request.Scopes=$typedScopes.ToArray();$request.Kinds=[string[]]$kinds
+  if($filters){
+    if($filters.DateFrom){$request.DateFrom=[datetime]$filters.DateFrom}
+    if($filters.DateTo){$request.DateTo=[datetime]$filters.DateTo}
+    if($null -ne $filters.MinSizeMB){$request.MinSizeMB=[double]$filters.MinSizeMB}
+    if($null -ne $filters.MaxSizeMB){$request.MaxSizeMB=[double]$filters.MaxSizeMB}
+  }
   return $request
 }
 
@@ -1805,7 +2060,7 @@ function Set-FolderScanUi([string]$mode) {
   $script:Progress.IsIndeterminate=$true
   $script:StopButton.IsEnabled=$true
   if($mode -eq 'Analysis'){
-    $script:AnalyzeButton.IsEnabled=$false;$script:FolderBox.IsEnabled=$false;Set-ScanControlsEnabled $false
+    $script:AnalyzeButton.IsEnabled=$false;$script:FolderBox.IsEnabled=$false;Set-ScanControlsEnabled $false;Set-ReportFilterAvailability $false $true
   }else{
     $script:AnalyzeButton.IsEnabled=$true;$script:FolderBox.IsEnabled=$true;Set-ScanControlsEnabled $true
   }
@@ -1815,7 +2070,7 @@ function Start-FolderScanNow($scan) {
   $worker=[CleanPhotoFolderScanner]::CreateWorker()
   $script:FolderScanWorker=$worker;$script:FolderScanState=$scan
   Set-FolderScanUi ([string]$scan.Mode)
-  if($scan.Mode -eq 'Analysis'){Set-Status 'Сканирую выбранные папки. Это может занять время; окно остаётся доступным.'}
+  if($scan.Mode -eq 'Analysis'){Set-Status 'Отбираю файлы по выбранным форматам, дате и размеру; окно остаётся доступным.'}
   else{Set-Status 'Проверяю сохранённые результаты в фоне. Можно менять форматы или начать анализ.'}
   $worker.add_ProgressChanged({
     param($sender,$eventArgs)
@@ -1823,7 +2078,7 @@ function Start-FolderScanNow($scan) {
     $parts=[string]$eventArgs.UserState -split '\|',2
     $location=if($parts.Count -gt 1){$parts[1]}else{''}
     if($location.Length -gt 64){$location='…'+$location.Substring($location.Length-61)}
-    $prefix=if($script:FolderScanState.Mode -eq 'Analysis'){'Читаю выбранные папки'}else{'Ищу сохранённые результаты'}
+    $prefix=if($script:FolderScanState.Mode -eq 'Analysis'){'Отбираю файлы'}else{'Ищу сохранённые результаты'}
     Set-Status ("{0}: каталогов просмотрено {1} · {2}" -f $prefix,$parts[0],$location)
   })
   $worker.add_RunWorkerCompleted({
@@ -1836,11 +2091,13 @@ function Start-FolderScanNow($scan) {
     if(!$completed){return}
     if($eventArgs.Cancelled){
       $script:StopButton.IsEnabled=$false;$script:AnalyzeButton.IsEnabled=$true;$script:FolderBox.IsEnabled=$true;Set-ScanControlsEnabled $true
+      $hasReport=[bool]($script:State -and $script:State.Rows -and $script:State.Rows.Count -gt 0);Set-ReportFilterAvailability $hasReport $false
       Set-Status 'Просмотр папок остановлен.';return
     }
     if($eventArgs.Error){
       $message=Write-AppError 'folder-scan' $eventArgs.Error
       $script:StopButton.IsEnabled=$false;$script:AnalyzeButton.IsEnabled=$true;$script:FolderBox.IsEnabled=$true;Set-ScanControlsEnabled $true
+      $hasReport=[bool]($script:State -and $script:State.Rows -and $script:State.Rows.Count -gt 0);Set-ReportFilterAvailability $hasReport $false
       Set-Status ('Не удалось просмотреть папки: '+$message);return
     }
     $result=$eventArgs.Result
@@ -1850,6 +2107,7 @@ function Start-FolderScanNow($scan) {
     }
     if((Get-FolderScanSignature $script:SelectedRootScopes (Get-SelectedImageKinds)) -ne $completed.Signature){
       $script:StopButton.IsEnabled=$false;$script:Progress.IsIndeterminate=$false
+      $hasReport=[bool]($script:State -and $script:State.Rows -and $script:State.Rows.Count -gt 0);Set-ReportFilterAvailability $hasReport $false
       Set-Status 'Параметры папок или форматов изменились. Нажмите «Начать анализ», чтобы проверить выбранные файлы.';return
     }
     Show-CachedFolderRows -root $completed.Root -files $result.Files -scanResult $result -rootScopes $completed.RootScopes -Prepared
@@ -1857,9 +2115,9 @@ function Start-FolderScanNow($scan) {
   $worker.RunWorkerAsync($scan.Request)
 }
 
-function Request-FolderScan([string]$mode,$scopes,[string[]]$kinds) {
+function Request-FolderScan([string]$mode,$scopes,[string[]]$kinds,$filters=$null) {
   $scopeCopy=@(foreach($scope in @($scopes)){[pscustomobject]@{Root=[IO.Path]::GetFullPath([string]$scope.Root);Recursive=[bool]$scope.Recursive;ExcludedPaths=@($scope.ExcludedPaths)}})
-  $scan=@{Mode=$mode;Root=[string]$scopeCopy[0].Root;RootScopes=$scopeCopy;Kinds=@($kinds);Signature=(Get-FolderScanSignature $scopeCopy $kinds);Request=(New-FolderScanRequest $scopeCopy $kinds)}
+  $scan=@{Mode=$mode;Root=[string]$scopeCopy[0].Root;RootScopes=$scopeCopy;Kinds=@($kinds);Filters=$filters;Signature=(Get-FolderScanSignature $scopeCopy $kinds);Request=(New-FolderScanRequest $scopeCopy $kinds $filters)}
   if($script:FolderScanWorker -and $script:FolderScanWorker.IsBusy){
     $script:PendingFolderScan=$scan
     Set-FolderScanUi $mode
@@ -1874,19 +2132,29 @@ function Show-CachedFolderRows([string]$root,$files=$null,$scanResult=$null,$roo
   if(!$Prepared){
     $scopes=@($script:SelectedRootScopes)
     if(!$scopes.Count){Set-FolderScopeControls $root;$scopes=@([pscustomobject]@{Root=$root;Recursive=[bool]$script:IncludeSubfolders;ExcludedPaths=@($script:ExcludedSubfolders)})}
-    $hasSavedData=$false
+    $hasSavedData=$false;$storedFilterValues=New-Object 'System.Collections.Generic.List[object]';$hasCompleteStoredFilterScope=$true
     foreach($scope in $scopes){
       $recent=@($script:RecentFolders|Where-Object{[string]::Equals([IO.Path]::GetFullPath([string]$_.Path),[IO.Path]::GetFullPath([string]$scope.Root),[StringComparison]::OrdinalIgnoreCase) -and ([int]$_.CacheCount -gt 0 -or [int]$_.RecycleCount -gt 0)})
-      if($recent.Count -or (Test-Path -LiteralPath (Get-LastFolderVerdictPath ([string]$scope.Root)) -PathType Leaf)){$hasSavedData=$true;break}
+      $report=Read-LastFolderVerdicts ([string]$scope.Root)
+      $reportOptions=if($report.Metadata){$report.Metadata.Options}else{$null}
+      if($reportOptions -and ($reportOptions.PSObject.Properties.Name -contains 'AnalysisFilters')){$storedFilterValues.Add($reportOptions.AnalysisFilters)}else{$hasCompleteStoredFilterScope=$false}
+      if($recent.Count -or (Test-Path -LiteralPath (Get-LastFolderVerdictPath ([string]$scope.Root)) -PathType Leaf)){$hasSavedData=$true}
     }
     if(!$hasSavedData){
       $script:State=$null;$script:CacheScan=$null;$script:ReportView=$null;$script:ReportGrid.ItemsSource=$null;$script:PreviewImage.Source=$null;$script:DetailText.Text=''
+      Set-ReportFilterAvailability $false $false
       $script:DeleteButton.IsEnabled=$false;$script:ClearMarksButton.IsEnabled=$false;$script:CountText.Text='Отчёт ещё не сформирован.'
       $script:Progress.IsIndeterminate=$false;$script:StopButton.IsEnabled=$false;$script:AnalyzeButton.IsEnabled=$true;Set-ScanControlsEnabled $true
       Set-Status 'Папка выбрана. Выберите форматы и нажмите «Начать анализ».'
       return
     }
-    Request-FolderScan 'Cache' $scopes (Get-SelectedImageKinds)
+    $storedAnalysisFilters=$null
+    if($hasCompleteStoredFilterScope -and $storedFilterValues.Count -eq $scopes.Count){
+      $serializedFilters=@($storedFilterValues|ForEach-Object{ConvertTo-Json -InputObject $_ -Compress -Depth 4}|Sort-Object -Unique)
+      if($serializedFilters.Count -eq 1){$storedAnalysisFilters=$storedFilterValues[0]}
+    }
+    Set-ReportFilterAvailability $false $true
+    Request-FolderScan 'Cache' $scopes (Get-SelectedImageKinds) $storedAnalysisFilters
     return
   }
   try {
@@ -1906,6 +2174,7 @@ function Show-CachedFolderRows([string]$root,$files=$null,$scanResult=$null,$roo
     if (!$savedOptions -and $lastVerdicts.Metadata.Legacy) { $savedOptions=Get-CurrentScanOptions }
     $script:CacheScan=@{Root=$root;RootScopes=$scopes;Files=@($files);Index=0;Rows=$rows;CacheHits=0;VerdictMatches=0;DeleteMarked=0;Protected=0;Verdicts=$lastVerdicts;Options=$savedOptions;SkippedDirectories=[int]$scanResult.SkippedDirectories;ErrorSamples=@($scanResult.ErrorSamples)}
     Set-ReportRows $rows
+    Set-ReportFilterAvailability $false $true
     $script:ReportGrid.IsReadOnly=$true
     $script:State=@{Root=$root;RootScopes=$scopes;Rows=$rows;Results=$rows;Running=$true;Complete=$false;IsCachedPreview=$true;CacheLoading=$true;Options=$savedOptions}
     $script:PreviewImage.Source=$null; $script:DetailText.Text=''
@@ -1943,17 +2212,7 @@ $script:CacheScanTimer.Add_Tick({
           $verdictMatches=([string]$verdict.CacheKey -eq $cacheKey -and [string]$verdict.QuickHash -eq $quickHash -and [long]$verdict.Length -eq [long]$info.Length)
         }
         $cachedTimeout=[bool]($verdictMatches -and [string]$verdict.Status -eq 'Пропущен по тайм-ауту')
-        if (!$result -and !$verdictMatches) { continue }
-        if (!$result) {
-          $previewPath=[string]$verdict.PreviewPath
-          if ($previewPath -and !(Test-Path -LiteralPath $previewPath -PathType Leaf)) { $previewPath='' }
-          $capture=$null
-          if ($verdict.CaptureTime) { try { $capture=[datetime]::Parse([string]$verdict.CaptureTime,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind) } catch {} }
-          $metrics=if($previewPath){[CleanPhotoCore]::AnalyzePreviewMetrics($previewPath)}else{$null}
-          $embeddedMarker=if($verdict.EmbeddedProcessingMarker){[string]$verdict.EmbeddedProcessingMarker}elseif(!$cachedTimeout){$script:MarkerScanRequired}else{''}
-          $result=[pscustomobject]@{PreviewPath=$previewPath;Sharpness=[double]$verdict.Sharpness;Tenengrad=if($metrics){[double]$metrics.Tenengrad}else{[double]$verdict.Tenengrad};Width=[int]$verdict.Width;Height=[int]$verdict.Height;CaptureTime=$capture;PerceptualHash=[UInt64]0;DifferenceHash=if($metrics){$metrics.DifferenceHash}else{[UInt64]0};SceneDescriptor=if($metrics){$metrics.SceneDescriptor}else{$null};CacheMetadataPath='';ProcessingMarker=$embeddedMarker}
-        }
-        if ($verdictMatches -and !$result.PreviewPath -and !$cachedTimeout) { $verdictMatches=$false }
+        if (!$result -or !$result.PreviewPath -or !(Test-Path -LiteralPath ([string]$result.PreviewPath) -PathType Leaf)) { continue }
         $protection=Get-ProcessingProtection $file ([string]$result.ProcessingMarker)
         $hasXmp=[bool]$protection.HasXmp
         if ($verdictMatches -and (([bool]$verdict.HasXmp) -ne $hasXmp)) { $verdictMatches=$false }
@@ -1994,11 +2253,11 @@ $script:CacheScanTimer.Add_Tick({
     # can include additional folders that were intentionally omitted this time.
     $script:State.Options=if($canDeleteCached){Get-CurrentScanOptions}else{$scan.Options}
     $script:State.Complete=$canDeleteCached
-    $script:ReportGrid.IsReadOnly=!$canDeleteCached
+    $script:ReportGrid.IsReadOnly=$false
     $script:ClearMarksButton.IsEnabled=($canDeleteCached -and $scan.Rows.Count -gt 0)
-    $marked=@($scan.Rows | Where-Object DeleteCandidate).Count
-    $script:DeleteButton.IsEnabled=($canDeleteCached -and $marked -gt 0)
     Update-CacheScanSummary $scan $true
+    Update-ReportSummary
+    Set-ReportFilterAvailability ($scan.Rows.Count -gt 0) $false
     foreach($scope in @($scan.RootScopes)){$scopeRows=@($scan.Rows|Where-Object{Test-PathWithinFolder $_.Path $scope.Root});$scopeFiles=@($scan.Files|Where-Object{Test-PathWithinFolder $_ $scope.Root}).Count;Set-CachedFolderInfo ([string]$scope.Root) $scopeRows.Count $scopeFiles}
     if ($canDeleteCached -and $scan.Verdicts.Metadata.Legacy) { Set-Status 'Старый отчёт: параметры анализа не сохранены. Проверьте список перед удалением.' }
     elseif ($canDeleteCached) { Set-Status 'Восстановлен завершённый отчёт; удаление доступно после подтверждения.' }
@@ -2013,6 +2272,7 @@ $script:CacheScanTimer.Add_Tick({
     if ($script:State) { $script:State.Running=$false; $script:State.CacheLoading=$false }
     $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:BrowseButton.IsEnabled=$true; $script:FolderBox.IsEnabled=$true
     Set-ScanControlsEnabled $true
+    $hasReport=[bool]($script:State -and $script:State.Rows -and $script:State.Rows.Count -gt 0);Set-ReportFilterAvailability $hasReport $false
     $message=Write-AppError 'load-folder-cache' $_; Set-Status ('Не удалось показать кэш: ' + $message)
   }
 })
@@ -2292,6 +2552,7 @@ function Complete-Analysis {
   $script:BrowseButton.IsEnabled = $true
   $script:BrowseButton.IsEnabled = $true
   Set-ScanControlsEnabled $true
+  Set-ReportFilterAvailability ($rows.Count -gt 0) $false
   if (!$script:State.Complete -and !$script:State.PrimaryComplete) {
     foreach ($row in $rows) { if ($row.DeleteCandidate) { $row.DeleteCandidate = $false; $row.Status = 'Проверить'; $row.Reason = 'Анализ остановлен до завершения; рекомендация на удаление снята' } }
     $script:DeleteButton.IsEnabled = $false
@@ -2686,9 +2947,12 @@ function Complete-AnalysisFolderScan($scan,$scanResult) {
   try {
     $files=@($scanResult.Files)
     if(!$files.Count){
-      $script:AnalyzeButton.IsEnabled=$true;$script:StopButton.IsEnabled=$false;$script:FolderBox.IsEnabled=$true;Set-ScanControlsEnabled $true
-      $message='В выбранных папках не найдены файлы выбранных форматов.'
+      $script:State=$null;$script:CacheScan=$null;$script:ReportView=$null;$script:ReportGrid.ItemsSource=$null;$script:PreviewImage.Source=$null;$script:DetailText.Text=''
+      $script:DeleteButton.IsEnabled=$false;$script:ClearMarksButton.IsEnabled=$false
+      $script:AnalyzeButton.IsEnabled=$true;$script:StopButton.IsEnabled=$false;$script:FolderBox.IsEnabled=$true;Set-ScanControlsEnabled $true;Set-ReportFilterAvailability $false $false
+      $message=if($scanResult.CandidateFiles -gt 0){'По выбранным фильтрам файлов не найдено. Измените дату или размер.'}else{'В выбранных папках не найдены файлы отмеченных форматов.'}
       if($scanResult.SkippedDirectories -gt 0){$message+="`nПропущено недоступных каталогов: $($scanResult.SkippedDirectories)."}
+      $script:CountText.Text=$message
       [System.Windows.MessageBox]::Show($message,'Clean Photos',[System.Windows.MessageBoxButton]::OK,[System.Windows.MessageBoxImage]::Information)|Out-Null
       Set-Status $message;return
     }
@@ -2697,6 +2961,7 @@ function Complete-AnalysisFolderScan($scan,$scanResult) {
     Reset-ProcessingMarkerIndex
     New-Item -ItemType Directory -Force -Path $script:CacheRoot|Out-Null
     $options=Get-CurrentScanOptions
+    $options|Add-Member -NotePropertyName AnalysisFilters -NotePropertyValue $scan.Filters -Force
     $collection=New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
     $script:State=@{Root=$options.Root;RootScopes=$rootScopes;Files=$files;Index=0;Results=$collection;Rows=$collection;Running=$true;Complete=$false;Options=$options;PrimaryRecommendationsApplied=$false;CachedPreviewCount=0;PendingAnalysis=$null;WorkerProcess=$null;WorkerProcessed=0;SkippedDirectoryCount=[int]$scanResult.SkippedDirectories;SkippedDirectorySamples=@($scanResult.ErrorSamples)}
     Reset-ProcessingMarkerIndex
@@ -2705,13 +2970,16 @@ function Complete-AnalysisFolderScan($scan,$scanResult) {
     $script:AnalyzeButton.IsEnabled=$false;$script:StopButton.IsEnabled=$true;$script:DeleteButton.IsEnabled=$false;$script:FolderBox.IsEnabled=$false
     Set-ScanControlsEnabled $false
     $script:CountText.Text='Файлов: 0'
-    $status="Найдено файлов: $($files.Count)"
+    $status="Под фильтрами найдено файлов: $($files.Count)"
+    if($scanResult.FilteredFiles -gt 0){$status+=" · исключено фильтрами: $($scanResult.FilteredFiles)"}
     if($scanResult.SkippedDirectories -gt 0){$status+=" · недоступных каталогов пропущено: $($scanResult.SkippedDirectories)"}
+    $status+=' · дубли и серии будут сравниваться внутри этой выборки'
     Set-Status $status;Set-SleepBlock $true;$script:Timer.Start()
   } catch {
     Set-SleepBlock $false
     $message=Write-AppError 'start-analysis' $_
     $script:AnalyzeButton.IsEnabled=$true;$script:StopButton.IsEnabled=$false;$script:FolderBox.IsEnabled=$true;Set-ScanControlsEnabled $true
+    $hasReport=[bool]($script:State -and $script:State.Rows -and $script:State.Rows.Count -gt 0);Set-ReportFilterAvailability $hasReport $false
     Set-Status ('Не удалось начать анализ: '+$message)
     [System.Windows.MessageBox]::Show(('Не удалось начать анализ:`n'+$message+"`n`nПодробности записаны в "+(Join-Path $env:LOCALAPPDATA 'CleanPhotos\Logs\CleanPhotos.log')),'Clean Photos',[System.Windows.MessageBoxButton]::OK,[System.Windows.MessageBoxImage]::Error)|Out-Null
   }
@@ -2724,7 +2992,12 @@ $script:AnalyzeButton.Add_Click({
   foreach($scope in $rootScopes){if(!(Test-Path -LiteralPath $scope.Root -PathType Container)){[System.Windows.MessageBox]::Show(('Папка не найдена: '+$scope.Root),'Clean Photos',[System.Windows.MessageBoxButton]::OK,[System.Windows.MessageBoxImage]::Warning)|Out-Null;return}}
   $selectedKinds=Get-SelectedImageKinds
   if(!$selectedKinds.Count){[System.Windows.MessageBox]::Show('Выберите хотя бы одну группу форматов.','Clean Photos',[System.Windows.MessageBoxButton]::OK,[System.Windows.MessageBoxImage]::Warning)|Out-Null;return}
-  Request-FolderScan 'Analysis' $rootScopes $selectedKinds
+  Update-ReportFilters
+  if(!$script:ReportFiltersValid){return}
+  $analysisFilters=@{DateFrom=$script:ReportFilterState.DateFrom;DateTo=$script:ReportFilterState.DateTo;MinSizeMB=$script:ReportFilterState.MinSizeMB;MaxSizeMB=$script:ReportFilterState.MaxSizeMB}
+  $script:SuppressReportFilterEvents=$true;$script:FormatFilter.SelectedIndex=0;$script:ReportFilter.SelectedIndex=0;$script:SuppressReportFilterEvents=$false
+  Update-ReportFilters
+  Request-FolderScan 'Analysis' $rootScopes $selectedKinds $analysisFilters
 })
 
 $script:StopButton.Add_Click({
@@ -2742,6 +3015,7 @@ $script:StopButton.Add_Click({
     $script:CacheScan=$null; $script:State.Running=$false; $script:State.CacheLoading=$false; $script:State.Complete=$false
     Set-SleepBlock $false
     $script:AnalyzeButton.IsEnabled=$true; $script:StopButton.IsEnabled=$false; $script:BrowseButton.IsEnabled=$true; $script:FolderBox.IsEnabled=$true; Set-ScanControlsEnabled $true
+    Set-ReportFilterAvailability ($scan -and $scan.Rows.Count -gt 0) $false
     Set-Status 'Проверка кэша остановлена. Удаление по этим строкам недоступно.'; return
   }
   $script:Timer.Stop()
@@ -2759,6 +3033,7 @@ $script:StopButton.Add_Click({
 })
 
 $script:ReportGrid.Add_SelectionChanged({
+  Update-TransferButtons
   $row = $script:ReportGrid.SelectedItem
   if (!$row) { return }
   $script:DetailText.Text = "Путь: $($row.Path)`nФормат: $($row.Kind) · $($row.Width) × $($row.Height)`nОценка резкости: $($row.SharpnessText)`nВремя съёмки: $($row.CaptureTime)`nПричина: $($row.Reason)"
@@ -2767,7 +3042,35 @@ $script:ReportGrid.Add_SelectionChanged({
   } else { $script:PreviewImage.Source = $null }
 })
 
-$script:ReportFilter.Add_SelectionChanged({ Refresh-ReportRows })
+$script:PreviewImage.Add_MouseLeftButtonDown({
+  param($sender,$e)
+  if($e.ClickCount -eq 2 -and $script:ReportGrid.SelectedItem){
+    $e.Handled=$true
+    Show-LargePreview $script:ReportGrid.SelectedItem
+  }
+})
+
+$selectionCheckChanged = [System.Windows.RoutedEventHandler]{
+  param($sender,$e)
+  if($e.OriginalSource -is [System.Windows.Controls.CheckBox]){Update-ReportSummary}
+}
+$script:ReportGrid.AddHandler([System.Windows.Controls.Primitives.ToggleButton]::CheckedEvent,$selectionCheckChanged,$true)
+$script:ReportGrid.AddHandler([System.Windows.Controls.Primitives.ToggleButton]::UncheckedEvent,$selectionCheckChanged,$true)
+
+$script:FormatFilter.Add_SelectionChanged({ Update-ReportFilters })
+$script:ReportFilter.Add_SelectionChanged({ Update-ReportFilters })
+$script:DateFromFilter.Add_SelectedDateChanged({ Update-ReportFilters;Clear-DatePickerWatermark $script:DateFromFilter;Clear-DatePickerWatermark $script:DateToFilter })
+$script:DateToFilter.Add_SelectedDateChanged({ Update-ReportFilters;Clear-DatePickerWatermark $script:DateFromFilter;Clear-DatePickerWatermark $script:DateToFilter })
+$script:DateFromFilter.Add_Loaded({[void]$script:Window.Dispatcher.BeginInvoke([Action]{Clear-DatePickerWatermark $script:DateFromFilter;Clear-DatePickerWatermark $script:DateToFilter},[Windows.Threading.DispatcherPriority]::Loaded)})
+$script:MinSizeFilter.Add_TextChanged({ Update-ReportFilters })
+$script:MaxSizeFilter.Add_TextChanged({ Update-ReportFilters })
+$script:ClearReportFiltersButton.Add_Click({ Reset-ReportFilters; Refresh-ReportRows })
+$script:SelectVisibleButton.Add_Click({
+  if(!$script:State -or !$script:State.Rows -or $script:State.Running){return}
+  foreach($row in @($script:State.Rows)){$row.Selected=$false}
+  foreach($row in @(Get-VisibleReportRows)){$row.Selected=$true}
+  Update-ReportSummary
+})
 $script:AnalysisSettingsButton.Add_Click({ Show-AnalysisOptionsDialog; Update-ReportSummary })
 $script:StorageSettingsButton.Add_Click({ Show-StorageSettingsDialog })
 foreach ($control in @($script:RawCheck,$script:JpegCheck,$script:OtherCheck)) { $control.Add_Click({ Update-ReportSummary }) }
@@ -2782,17 +3085,15 @@ $script:ReportGrid.Add_PreviewMouseWheel({
 })
 
 $script:ReportGrid.Add_CellEditEnding({
-  [void]$script:Window.Dispatcher.BeginInvoke([Action]{ Refresh-ReportRows; Update-ReportSummary; Save-AnalysisReport | Out-Null })
+  [void]$script:Window.Dispatcher.BeginInvoke([Action]{ Update-ReportSummary },[Windows.Threading.DispatcherPriority]::Background)
 })
 
 $script:ClearMarksButton.Add_Click({
-  foreach ($row in $script:State.Rows) {
-    if ($row.DeleteCandidate -and $row.Status -notlike 'Защищён*') { $row.Status='Оставить'; $row.Reason='Отметка снята пользователем' }
-    $row.DeleteCandidate = $false
-  }
-  Save-AnalysisReport | Out-Null
-  Refresh-ReportRows; $script:DeleteButton.IsEnabled = $false; $script:CountText.Text = "Файлов: $($script:State.Rows.Count) · отмечено: 0 · защищено: $(@($script:State.Rows | Where-Object IsProcessingProtected).Count)"
+  if($script:State -and $script:State.Rows){foreach($row in @($script:State.Rows)){$row.Selected=$false}}
+  Refresh-ReportRows;Update-ReportSummary
 })
+$script:CopySelectedButton.Add_Click({Invoke-TransferSelectedFiles 'Copy'})
+$script:MoveSelectedButton.Add_Click({Invoke-TransferSelectedFiles 'Move'})
 
 function Clear-PreviewCache {
   if ($script:State -and $script:State.Running) {
@@ -2825,6 +3126,7 @@ function Clear-PreviewCache {
   }
   $script:RecentFolders.Clear();$script:CacheBytes=[long]0
   $script:State=$null;$script:CacheScan=$null;$script:DeleteButton.IsEnabled=$false;$script:ClearMarksButton.IsEnabled=$false
+  Set-ReportFilterAvailability $false $false
   $script:CountText.Text='Кэш и текущий отчёт очищены.';Set-Status 'Кэш всех папок удалён. Фотографии и отчёты не изменены.'
   Update-CacheButton
 }
@@ -2837,20 +3139,33 @@ $script:DeleteButton.Add_Click({
     return
   }
   if (!$script:State.Complete) { Show-AppNotice 'Анализ не завершён' 'Запустите анализ заново и дождитесь завершения.'; return }
-  $marked = @($script:State.Rows | Where-Object DeleteCandidate)
+  $visibleRows=Get-VisibleReportRows
+  $marked=@($visibleRows|Where-Object Selected)
   if (!$marked.Count) { return }
   $total = ($marked | Measure-Object Length -Sum).Sum
   $deleteScopes=@($script:State.RootScopes);if(!$deleteScopes.Count){$deleteScopes=@([pscustomobject]@{Root=$script:State.Root;Recursive=[bool]$script:IncludeSubfolders;ExcludedPaths=@($script:ExcludedSubfolders)})}
   $hasSubfoldersScope=@($deleteScopes|Where-Object{$_.Recursive}).Count -gt 0
+  $affectedDirectories=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  foreach($row in $marked){
+    foreach($scope in $deleteScopes){
+      if(!$scope.Recursive -or !(Test-PathWithinFolder ([string]$row.Path) ([string]$scope.Root))){continue}
+      $directory=[IO.Path]::GetDirectoryName([string]$row.Path)
+      while($directory -and (Test-PathWithinFolder $directory ([string]$scope.Root)) -and ![string]::Equals([IO.Path]::GetFullPath($directory),[IO.Path]::GetFullPath([string]$scope.Root),[StringComparison]::OrdinalIgnoreCase)){
+        [void]$affectedDirectories.Add([IO.Path]::GetFullPath($directory))
+        $parent=[IO.Directory]::GetParent($directory);if(!$parent){break};$directory=$parent.FullName
+      }
+    }
+  }
   $deleteOptions=Show-DeleteDialog $marked ([long]$total) $hasSubfoldersScope
   if (!$deleteOptions) { return }
   Reset-ProcessingMarkerIndex
   $script:DeletionState = @{
     Rows=$marked; Index=0; Deleted=0; Freed=[long]0; Skipped=0; Permanent=[bool]$deleteOptions.Permanent
-    Root=$script:State.Root; RootScopes=$deleteScopes; RemoveEmpty=[bool]$deleteOptions.RemoveEmpty; Recursive=$hasSubfoldersScope; ExcludedSubfolders=@($script:ExcludedSubfolders); CleanupStarted=$false
+    Root=$script:State.Root; RootScopes=$deleteScopes; RemoveEmpty=[bool]$deleteOptions.RemoveEmpty; Recursive=$hasSubfoldersScope; CleanupDirectories=@($affectedDirectories); ExcludedSubfolders=@($script:ExcludedSubfolders); CleanupStarted=$false
   }
   $script:State.Running = $true
   $script:DeleteButton.IsEnabled = $false; $script:DeleteButton.Content = 'Удаление…'
+  Update-TransferButtons
   $script:AnalyzeButton.IsEnabled = $false; if ($script:ClearCacheButton) { $script:ClearCacheButton.IsEnabled = $false }
   $script:ClearMarksButton.IsEnabled = $false; $script:ReportGrid.IsReadOnly = $true
   $script:FolderBox.IsEnabled = $false; $script:BrowseButton.IsEnabled = $false
@@ -2886,6 +3201,7 @@ $script:DeleteTimer.Add_Tick({
           foreach ($cachedFile in @($row.PreviewPath,$row.CacheMetadataPath)) { if ($cachedFile -and (Test-Path -LiteralPath $cachedFile)) { Remove-Item -LiteralPath $cachedFile -Force -ErrorAction SilentlyContinue } }
       }
     } catch { $work.Skipped++; $row.DeleteCandidate=$false; $row.Status = 'Ошибка удаления'; $row.Reason = $_.Exception.Message }
+    $row.Selected=$false
     $script:Progress.Value = $work.Index
     $script:CountText.Text = "Удаление: $($work.Index)/$($work.Rows.Count) · успешно: $($work.Deleted) · пропущено: $($work.Skipped)"
     Set-Status ("Удаление {0}/{1}: {2}" -f $work.Index,$work.Rows.Count,$row.Name)
@@ -2902,20 +3218,27 @@ $script:DeleteTimer.Add_Tick({
   $script:DeleteTimer.Stop()
   if ($work.RemoveEmpty -and $hasSubfoldersScope) {
     Set-Status 'Удаление завершено; убираются пустые подпапки…'
-    $dirsToClean=New-Object 'System.Collections.Generic.List[string]'
-    foreach($scope in @($work.RootScopes)){if(!$scope.Recursive){continue};foreach($dir in (Get-DescendantDirectories ([string]$scope.Root))){$excluded=$false;foreach($excludedRoot in @($scope.ExcludedPaths)){if(Test-PathWithinFolder $dir ([string]$excludedRoot)){$excluded=$true;break}};if(!$excluded){$dirsToClean.Add($dir)}}}
-    $cleanedPaths=@{}
-    foreach ($dir in @($dirsToClean | Sort-Object @{Expression={ $_.Length };Descending=$true})) { if($cleanedPaths.ContainsKey($dir)){continue};$cleanedPaths[$dir]=$true;try { if (@(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $dir -Force } } catch {} }
+    foreach ($dir in @($work.CleanupDirectories | Sort-Object @{Expression={ $_.Length };Descending=$true})) {
+      $withinScope=$false;$excluded=$false
+      foreach($scope in @($work.RootScopes)){
+        if(!$scope.Recursive -or !(Test-PathWithinFolder $dir ([string]$scope.Root))){continue}
+        $withinScope=$true
+        foreach($excludedRoot in @($scope.ExcludedPaths)){if(Test-PathWithinFolder $dir ([string]$excludedRoot)){$excluded=$true;break}}
+        if($excluded){break}
+      }
+      if(!$withinScope -or $excluded){continue}
+      try { if (@(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $dir -Force } } catch {}
+    }
   }
   $script:State.Running = $false
   $script:DeletionState = $null
-  $script:DeleteButton.Content = 'Удалить отмеченные…'
+  $script:DeleteButton.Content = 'Удалить выбранные…'
   $script:AnalyzeButton.IsEnabled = $true; if ($script:ClearCacheButton) { $script:ClearCacheButton.IsEnabled = $true }
   $script:FolderBox.IsEnabled = $true; $script:BrowseButton.IsEnabled = $true
-  $script:ReportGrid.IsReadOnly = $false; $script:ClearMarksButton.IsEnabled = ($script:State.Rows.Count -gt 0)
+  $script:ReportGrid.IsReadOnly = $false; $script:ClearMarksButton.IsEnabled = $false
   Set-ScanControlsEnabled $true
   $script:Progress.IsIndeterminate = $false; $script:Progress.Value = $script:Progress.Maximum
-  Refresh-ReportRows; $remaining = @($script:State.Rows | Where-Object DeleteCandidate).Count; $script:DeleteButton.IsEnabled = ($remaining -gt 0 -and $script:State.Complete)
+  Refresh-ReportRows;Update-ReportSummary
   foreach($scope in @($work.RootScopes)){Refresh-RecycleBinFolders ([string]$scope.Root)}
   Update-CacheButton
   $script:CountText.Text = "Удалено: $($work.Deleted) · пропущено/ошибка: $($work.Skipped) · освобождено: $([math]::Round($work.Freed/1MB,1)) МБ"
@@ -2954,4 +3277,7 @@ $script:Window.Dispatcher.add_UnhandledException({
   } catch {}
 })
 
+$script:ReportFilterState=@{Format='All';Verdict='All';DateFrom=$null;DateTo=$null;MinSizeMB=$null;MaxSizeMB=$null}
+$script:ReportFiltersValid=$true
+Set-ReportFilterAvailability $false $false
 $script:Window.ShowDialog() | Out-Null
